@@ -130,3 +130,7 @@ Status discovery does not need the camera username/password or an app account. T
 ## Related project
 
 [xmeye_cloud_to_rtsp](https://github.com/wire67/xmeye_cloud_to_rtsp) focuses on forwarding camera video to other applications, including MediaMTX integration. It uses Windows NetSdk DLLs. Its SDK-version requirements, RTSP setup and FFmpeg network-serving instructions apply to that project; xmplayer uses its own Python transport and local GUI playback.
+
+## License
+
+xmplayer is released under the [MIT License](LICENSE). Anyone may use, modify, integrate, and redistribute the code under its terms, including for internal and commercial use. Authorization to access devices or use the manufacturer's cloud services is separate.
