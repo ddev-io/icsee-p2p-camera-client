@@ -103,9 +103,47 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(login['mode'], 'auto')
         self.assertEqual(login['admin_token'], 'account-device-token')
 
+    def test_fast_start_is_limited_to_first_live_attempt(self):
+        for enabled, expected in ((True, [True, False]), (False, [False, False])):
+            with self.subTest(enabled=enabled):
+                if not enabled:
+                    self.path.write_text(json.dumps(dict(self.raw, fast_live_start=False)), encoding='utf8')
+                config = load_monitor_config(self.path)
+                with patch.dict(service.os.environ, {'ICSEE_RESPONSE_GATED_FIRST6611': ''}), \
+                     patch.object(service, '_load_or_refresh_rps_tokens', return_value=('auth', {}, 'token', {})), \
+                     patch.object(service, '_agent_client_token', return_value='client'), \
+                     patch.object(service, '_cached_status_servers', return_value=[]), \
+                     patch.object(service, '_save_relay_cache_server'), \
+                     patch.object(service.legacy_api.RpsLiveChain, 'run', side_effect=[{}, {}]) as run:
+                    service.run_monitor_live_stream(config, quality='sd', attempts=2)
+                self.assertEqual([call.kwargs['fast_live_start'] for call in run.call_args_list], expected)
+
     def test_cloud_messages_do_not_fall_back_to_a_saved_account(self):
         with self.assertRaisesRegex(service.MonitorCaptureError, 'account sign-in'):
             service.fetch_monitor_messages(self.cloud_config())
+
+    def test_recording_uses_fast_start_once_and_preserves_playback_range(self):
+        item = service.RecordingItem('Test', '2026-01-02 11:10:01', '2026-01-02 11:10:22', 21)
+        with patch.object(service, '_load_or_refresh_rps_tokens', return_value=('auth', {}, 'token', {})), \
+             patch.object(service, '_agent_client_token', return_value='client'), \
+             patch.object(service, '_cached_status_servers', return_value=[]), \
+             patch.object(service, '_save_relay_cache_server'), \
+             patch.object(service.legacy_api.RpsLiveChain, 'run', side_effect=lambda **kwargs: {}) as run:
+            service.run_recording_playback_stream(self.config, item, attempts=2)
+            service.run_recording_playback_stream(self.config, item, attempts=1, fast_start=False)
+            self.path.write_text(json.dumps(dict(self.raw, fast_recording_start=False)), encoding='utf8')
+            service.run_recording_playback_stream(load_monitor_config(self.path), item, attempts=1)
+        calls = [call.kwargs for call in run.call_args_list]
+        self.assertEqual([call['fast_recording_start'] for call in calls], [True, False, False, False])
+        for call in calls:
+            self.assertFalse(call['plain_handoff'])
+            self.assertFalse(call.get('fast_live_start'))
+            commands = call['encrypted_followup_frames']
+            payloads = [json.loads(command['plain_payload_text'])['OPPlayBack'] for command in commands]
+            self.assertEqual([p['Action'] for p in payloads], ['Claim', 'SetIntelligentType', 'Start'])
+            self.assertEqual(payloads[-1]['StartTime'], item.start_time)
+            self.assertEqual(payloads[-1]['EndTime'], item.end_time)
+            self.assertEqual(commands[1]['wait_for_response_ret'], 100)
 
     def test_rejected_device_password_stops_monitor_retries(self):
         result = {'tcp_encrypted_probe': {'frames': {'control_frames': [

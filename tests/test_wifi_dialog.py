@@ -27,7 +27,9 @@ class WifiDialogTests(unittest.TestCase):
                          WifiNetwork('Open', 'OPEN', 'NONE', 11, '-70'),
                          WifiNetwork('WEP', 'SHARED', 'WEP', 1, '-60')]
         self.settings = CameraWifi('Current', self.networks, _config={'SSID': 'Current', 'Keys': 'old-secret'})
-        self.read_patch = patch.object(wifi, 'read_camera_wifi', side_effect=lambda *a, **kw: copy.deepcopy(self.settings))
+        # Capturing self keeps Tk variables in a cycle that a worker thread may collect.
+        settings = self.settings
+        self.read_patch = patch.object(wifi, 'read_camera_wifi', side_effect=lambda *a, **kw: copy.deepcopy(settings))
         self.read_patch.start()
         self.before_save = Mock()
         self.dialog = wifi.CameraWifiDialog(self.root, SimpleNamespace(device_name='Test camera'), self.palette,

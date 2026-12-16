@@ -3132,6 +3132,7 @@ def run_probe(
         extend_on_activity: bool = False,
         keepalive_replay_start_delay: float = 0.0,
         keepalive_replay_interval: float = 0.0,
+        media_claim_accepted: threading.Event | None = None,
     ) -> dict[str, Any]:
         result: dict[str, Any] = {
             "status": "error",
@@ -3449,6 +3450,8 @@ def run_probe(
                                 payload_json = {}
                             if int(_intish(payload_json.get("Ret"), -1) or -1) == 100:
                                 opmonitor_success_seen = True
+                                if media_claim_accepted is not None:
+                                    media_claim_accepted.set()
                                 keepalive_debug["opmonitor_success_seen"] = True
                                 if keepalive_debug.get("opmonitor_success_at") is None:
                                     keepalive_debug["opmonitor_success_at"] = time.time()
@@ -4184,6 +4187,7 @@ def run_prebound_local_agent_live_probe(
     on_data_frame_payload: Callable[[bytes, str], None] | None = None,
     stop_event: threading.Event | None = None,
     extend_on_activity: bool = False,
+    media_claim_accepted: threading.Event | None = None,
 ) -> dict[str, Any]:
     probe = AgentTcpLiveProbe()
     probe.vekey1 = str(vekey1 or "")
@@ -4245,6 +4249,7 @@ def run_prebound_local_agent_live_probe(
         extend_on_activity=extend_on_activity,
         keepalive_replay_start_delay=keepalive_replay_start_delay,
         keepalive_replay_interval=keepalive_replay_interval,
+        media_claim_accepted=media_claim_accepted,
     )
     result["agent_bind"] = bind_proxy.summary()
     return result
@@ -4306,6 +4311,8 @@ class AgentTcpEncryptedClaimProbe:
         dynamic_followup_queue: Any | None = None,
         progress_callback: Callable[[str], None] | None = None,
         stop_on_login_rejection: bool = False,
+        fast_recording_start: bool = False,
+        next_file_query: Callable[[dict[str, Any]], str | None] | None = None,
     ) -> dict[str, Any]:
         result: dict[str, Any] = {
             "status": "error",
@@ -4520,6 +4527,7 @@ class AgentTcpEncryptedClaimProbe:
             plain_handoff_join_timeout = 0.0
             plain_handoff_async_result: dict[str, Any] = {}
             plain_handoff_live_data_seen = threading.Event()
+            media_claim_accepted: threading.Event | None = None
             followup_send_error: dict[str, Any] | None = None
             plain_handoff_trigger = str((plain_handoff_config or {}).get("start_trigger") or "after_second_413").strip().lower()
             plain_handoff_prepare_early = bool((plain_handoff_config or {}).get("prepare_early", True))
@@ -5168,6 +5176,7 @@ class AgentTcpEncryptedClaimProbe:
                         on_data_frame_payload=_forward_plain_handoff_payload,
                         stop_event=stop_event,
                         extend_on_activity=plain_handoff_extend_on_activity,
+                        media_claim_accepted=media_claim_accepted,
                     )
                     _record_plain_handoff_event(
                         "run_prebound_probe_end",
@@ -5373,13 +5382,52 @@ class AgentTcpEncryptedClaimProbe:
                 handoff_result_bundle["plain_handoff_probe"] = best_handoff_probe
                 return handoff_result_bundle
 
+            def _recv_control_chunk() -> bytes:
+                nonlocal followup_next_due_at
+                if media_claim_accepted is not None and followup_frames and followup_frames[0].get("start_on_media_claim"):
+                    # The media acknowledgement arrives on a different socket.
+                    # Drain control replies while waiting, without blocking Start
+                    # for the entire control socket timeout.
+                    if media_claim_accepted.is_set():
+                        followup_next_due_at = time.time()
+                        return b""
+                    remaining = followup_next_due_at - time.time()
+                    if remaining <= 0 or not select.select([sock], [], [], min(0.05, remaining))[0]:
+                        return b""
+                elif fast_recording_start and followup_frames and _followup_wait_satisfied(followup_frames[0]):
+                    # The camera may send nothing between SetIntelligentType and
+                    # Start. Wake at the scheduled time even on a silent socket.
+                    remaining = followup_next_due_at - time.time()
+                    if remaining <= 0 or not select.select([sock], [], [], remaining)[0]:
+                        return b""
+                return sock.recv(8192)
+
+            def _request_next_file_page(summary: dict[str, Any]) -> bool:
+                if next_file_query is None or (stop_event is not None and stop_event.is_set()):
+                    return False
+                if not sent_followups or sent_followups[-1]["cmd"] != 0x05A0:
+                    return False
+                payload_text = next_file_query(_frame_json_payload(summary))
+                if not payload_text or not current_dataenc_key or (stop_event is not None and stop_event.is_set()):
+                    return False
+                query = build_6611_dataenc_followup(
+                    cmd=0x05A0,
+                    plain_payload_text=payload_text,
+                    communicate_key=current_dataenc_key,
+                    session_id=runtime_session_id_live,
+                    msg_id=sent_followups[-1]["msg_id"] + 8,
+                )
+                return _send_followup_dict(query)
+
             end_time = time.time() + max(0.5, capture_seconds)
             while time.time() < end_time and len(frames) < max_frames and not (stop_event is not None and stop_event.is_set()):
                 _drain_dynamic_followup_queue()
                 if not _send_due_dynamic_followups():
                     break
                 try:
-                    chunk = sock.recv(8192)
+                    chunk = _recv_control_chunk()
+                    if next_file_query is not None and not chunk:
+                        break  # EOF while listing files. Resume on a new connection.
                 except socket.timeout:
                     chunk = b""
                 except (ConnectionAbortedError, ConnectionResetError, OSError) as exc:
@@ -5422,6 +5470,12 @@ class AgentTcpEncryptedClaimProbe:
                             )
                             _emit_progress(f"TCP response {_tcp_progress_payload(progress_summary)}")
                             _note_wait_response(parsed_frame)
+                            if next_file_query is not None and parsed_frame.cmd == 0x05A1:
+                                if not _request_next_file_page(progress_summary):
+                                    end_time = time.time()
+                                    break
+                                end_time = time.time() + capture_seconds
+                                continue
                             if parsed_frame.cmd in stop_after_response_cmds:
                                 end_time = min(end_time, time.time() + 0.2)
                             if parsed_frame.cmd == 0x03E9:
@@ -5651,6 +5705,9 @@ class AgentTcpEncryptedClaimProbe:
                                 except Exception:
                                     pass
                             if plain_handoff_config and not plain_handoff_started:
+                                if plain_handoff_config.get("fast_live_start") and prebound_plain_bind_proxy is not None:
+                                    plain_handoff_trigger = "after_login"
+                                    media_claim_accepted = threading.Event()
                                 plain_handoff_pending = True
                                 _maybe_start_plain_handoff("after_login")
                             runtime_msg_base = int(login_followup_msg_id or login_response_live.msg_id) + 16
@@ -5695,6 +5752,7 @@ class AgentTcpEncryptedClaimProbe:
                             elif controller_auto and current_dataenc_key and not auto_controller_enqueued:
                                 auto_followups = build_controller_auto_followups(
                                     profile=controller_profile,
+                                    fast_live_start=media_claim_accepted is not None,
                                     runtime_session_id=runtime_session_id,
                                     runtime_msg_id=runtime_msg_base,
                                     communicate_key=current_dataenc_key,
@@ -6151,6 +6209,9 @@ class RpsLiveChain:
         dynamic_followup_queue: Any | None = None,
         progress_callback: Callable[[str], None] | None = None,
         include_agent_response_metadata: bool = False,
+        fast_live_start: bool = False,
+        fast_recording_start: bool = False,
+        next_file_query: Callable[[dict[str, Any]], str | None] | None = None,
     ) -> dict[str, Any]:
         normalized_runtime_mode = str(runtime_mode or "baseline_20260323").strip() or "baseline_20260323"
         baseline_runtime = normalized_runtime_mode == "baseline_20260323"
@@ -6233,6 +6294,10 @@ class RpsLiveChain:
             server_port = str(entry.get("ServerPort") or "").strip()
 
         should_probe_idr_early = bool(plain_handoff or (wakeup_probe_enabled and not baseline_runtime))
+        # A usable route is sufficient for playback and file queries. Missing routes and
+        # wake-up requests still use the IDR lookup below.
+        if (fast_live_start or fast_recording_start or next_file_query is not None) and server_ip and server_port:
+            should_probe_idr_early = False
         if should_probe_idr_early:
             try:
                 _emit_progress("IDR status request")
@@ -6453,6 +6518,7 @@ class RpsLiveChain:
                     "probe_timeout": min(float(timeout), 12.0),
                     "rounds": 1,
                     "start_trigger": plain_handoff_trigger,
+                    "fast_live_start": fast_live_start,
                     "stream_type": str(plain_handoff_stream_type or "Extra1"),
                     "initial_payload_text": str(plain_handoff_initial_payload_text or ""),
                     "initial_code": plain_handoff_initial_code,
@@ -6644,6 +6710,8 @@ class RpsLiveChain:
                             followup_delay=encrypted_followup_delay,
                             login_followup_builder=encrypted_login_followup,
                             stop_on_login_rejection=(encrypted_login_followup or {}).get('mode') == 'password',
+                            fast_recording_start=fast_recording_start,
+                            next_file_query=next_file_query,
                             controller_auto=encrypted_controller_auto,
                             controller_profile=encrypted_controller_profile,
                             plain_handoff_config=integrated_plain_handoff,
@@ -8689,6 +8757,7 @@ def build_opt_upload_data_followup(
 def build_controller_auto_followups(
     *,
     profile: str,
+    fast_live_start: bool = False,
     runtime_session_id: int,
     runtime_msg_id: int,
     communicate_key: str,
@@ -9963,6 +10032,14 @@ def build_controller_auto_followups(
                 burst_group=None,
             )
         )
+        if fast_live_start:
+            # Keep the query order and the original cumulative Start deadline
+            # for devices that never send a separate media Claim acknowledgement.
+            start = builder_schedule[-1]
+            start["start_on_media_claim"] = True
+            for query in builder_schedule[:-1]:
+                start["delay_before"] += query.pop("delay_before", 0.0)
+                query["burst_group"] = "live_start_queries"
         builder_schedule.append(
             _mark_followup(
                 build_named_session_followup(

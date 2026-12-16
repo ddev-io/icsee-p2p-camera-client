@@ -202,7 +202,7 @@ def save_recording(config: MonitorConfig, recording: service.RecordingItem, dest
             try:
                 try:
                     service.run_recording_playback_stream(
-                        config, recording, stop_event=transport_stop, attempts=1,
+                        config, recording, stop_event=transport_stop, attempts=1, fast_start=False,
                         capture_seconds=max(180.0, duration * 3 + 120), data_frame_callback=receive,
                         status_callback=lambda _state, detail: progress(None, detail)
                         if not received_bytes else None,

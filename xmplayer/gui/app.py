@@ -1966,6 +1966,8 @@ def _run_gui_session() -> int:
                         else self._ui_queue.put(('frame', image, generation))
                     ),
                     output_fps=self.config_data.playback_fps if recording is not None else None,
+                    live=recording is None,
+                    fast_recording_start=self.config_data.fast_recording_start,
                 )
                 reconnect_index = 0
                 while not master_stop_event.is_set():

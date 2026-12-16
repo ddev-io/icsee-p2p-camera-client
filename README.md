@@ -97,6 +97,9 @@ Edit `desktop_monitor.local.json` when it exists; otherwise edit `desktop_monito
 | --- | --- |
 | `device_name` | Window title and camera label |
 | `default_quality` | Initial `sd` or `hd` stream |
+| `fast_live_start` | Defaults to `true` for the standard live profile. The first attempt opens the media channel alongside the camera queries. Retries use the original sequence. Set to `false` for cameras that need the original timing on every attempt. |
+| `fast_recording_start` | Defaults to `true`. Shortens the first connection attempt and FFmpeg's initial analysis when playing camera recordings. Set to `false` to restore the previous playback behavior. Recording lists and MP4 downloads are unchanged. |
+| `fast_recording_list` | Defaults to `true`. Loads successive pages of the recording list over one camera connection. If the connection ends early, the client resumes at the first missing page. Set to `false` to reconnect for every page. |
 | `ffmpeg_path` | `ffmpeg` on `PATH`, or a path to the executable |
 | `display_mode` | `raw` for the original frame arrangement; `stacked_split` for horizontal dual-view layout |
 | `playback_fps` | GUI display rate; does not change the camera's encoded frame rate |

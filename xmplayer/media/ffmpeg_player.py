@@ -156,7 +156,14 @@ class FFmpegStreamDecoder:
         self._stop_event = threading.Event()
         self._on_frame: Callable[[Any], None] | None = None
 
-    def start(self, *, on_frame: Callable[[Any], None], output_fps: float | None = None) -> None:
+    def start(
+        self,
+        *,
+        on_frame: Callable[[Any], None],
+        output_fps: float | None = None,
+        live: bool = False,
+        fast_recording_start: bool = True,
+    ) -> None:
         from PIL import Image
 
         if self._process is not None:
@@ -168,9 +175,12 @@ class FFmpegStreamDecoder:
             self.ffmpeg_path,
             '-loglevel', 'error',
             '-flags', 'low_delay',
-            '-f', 'hevc',
-            '-i', 'pipe:0',
         ]
+        if live or fast_recording_start:
+            # Limit HEVC probing to 32 KiB / 100 ms of media. Keep the probed
+            # packets so the decoder can use the first keyframe.
+            cmd.extend(['-probesize', '32768', '-analyzeduration', '100000'])
+        cmd.extend(['-f', 'hevc', '-i', 'pipe:0'])
         if self.width is not None and self.height is not None:
             vf = f'scale=w={self.width}:h={self.height}:force_original_aspect_ratio=decrease,pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:black'
             cmd.extend(['-vf', vf])

@@ -45,6 +45,9 @@ class MonitorConfig:
     cloud_id: str = ''
     device_username: str = 'admin'
     device_password: str = field(default='', repr=False)
+    fast_live_start: bool = True
+    fast_recording_start: bool = True
+    fast_recording_list: bool = True
 
 
 def _resolve_path(project_root: Path, value: str) -> Path:
@@ -144,6 +147,9 @@ def load_monitor_config(config_path: str | Path | None = None) -> MonitorConfig:
         cloud_id=str(raw.get('cloud_id') or '').strip(),
         device_username=str(raw.get('device_username') or 'admin').strip(),
         device_password=str(raw.get('device_password') or ''),
+        fast_live_start=raw.get('fast_live_start', True) is True,
+        fast_recording_start=raw.get('fast_recording_start', True) is True,
+        fast_recording_list=raw.get('fast_recording_list', True) is True,
     )
     if cfg.default_quality not in {'sd', 'hd'}:
         raise ValueError('default_quality must be sd or hd')

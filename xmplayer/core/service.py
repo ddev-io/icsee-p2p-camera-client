@@ -1570,8 +1570,8 @@ def _find_opfilequery_response(result: dict[str, Any]) -> tuple[dict[str, Any] |
     return None, meta
 
 
-def _build_opfilequery_followup(begin_time: str, end_time: str) -> dict[str, Any]:
-    payload_text = json.dumps(
+def _opfilequery_payload(begin_time: str, end_time: str) -> str:
+    return json.dumps(
         {
             'Name': 'OPFileQuery',
             'OPFileQuery': {
@@ -1587,6 +1587,9 @@ def _build_opfilequery_followup(begin_time: str, end_time: str) -> dict[str, Any
         ensure_ascii=False,
         separators=(',', ':'),
     )
+
+
+def _build_opfilequery_followup(begin_time: str, end_time: str) -> dict[str, Any]:
     return {
         'send_phase': 'post_login',
         'msg_type': 0,
@@ -1596,7 +1599,7 @@ def _build_opfilequery_followup(begin_time: str, end_time: str) -> dict[str, Any
         'cmd': 0x05A0,
         'code': 0,
         'code_endian': 'be',
-        'plain_payload_text': payload_text,
+        'plain_payload_text': _opfilequery_payload(begin_time, end_time),
         'delay_before': 0.2,
         'stop_after_response_cmd': 0x05A1,
     }
@@ -1644,8 +1647,11 @@ def _query_device_recordings_page(
     timeout: int,
     server_attempts: list[tuple[str, str]],
     stop_event: threading.Event | None = None,
+    next_file_query: Callable[[dict[str, Any]], str | None] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any], tuple[str, str] | None]:
     followup = _build_opfilequery_followup(begin_time, end_time)
+    if next_file_query is not None:
+        followup['delay_before'] = 0.0
     last_meta: dict[str, Any] = {'begin_time': begin_time, 'end_time': end_time}
     for status_host, status_port in server_attempts:
         _raise_if_cancelled(stop_event)
@@ -1685,6 +1691,7 @@ def _query_device_recordings_page(
             encrypted_combine_mode='CONNECT_ALL',
             encrypted_trans_mode='TCP',
             encrypted_followup_frames=[followup],
+            next_file_query=next_file_query,
             encrypted_followup_delay=0.0,
             encrypted_login_followup=_build_login_followup(serial_number, admin_token, controller_profile, config=config),
             encrypted_controller_auto=False,
@@ -1739,15 +1746,58 @@ def fetch_device_recordings(
     preferred_server: tuple[str, str] | None = None
     recordings_by_key: dict[tuple[str, str, str, int], RecordingItem] = {}
     pages: list[dict[str, Any]] = []
-    page_begin_dt = day_begin_dt
+    page_begin_dt: datetime | None = day_begin_dt
+    page_limit = max(int(max_pages), 1)
     last_meta: dict[str, Any] = {}
     last_success_ret: Any = None
     partial_error = ''
 
-    for page_index in range(max(int(max_pages), 1)):
+    def collect_page(response: dict[str, Any], *, continuation: bool = False) -> bool:
+        nonlocal page_begin_dt, last_success_ret
+        if page_begin_dt is None:
+            return False
+        items = _recordings_from_opfilequery(response)
+        previous_count = len(recordings_by_key)
+        for item in items:
+            recordings_by_key.setdefault(_recording_key(item), item)
+        new_count = len(recordings_by_key) - previous_count
+        if continuation and items and not new_count:
+            # Some devices replay the previous response within one session.
+            # Retry this cursor once using the regular per-page connection.
+            return False
+        last_success_ret = response.get('Ret')
+        pages.append({
+            'page': len(pages) + 1,
+            'begin_time': page_begin_dt.strftime('%Y-%m-%d %H:%M:%S'),
+            'end_time': end_time,
+            'ret': last_success_ret,
+            'count': len(items),
+            'new_count': new_count,
+        })
+        previous_begin = page_begin_dt
+        page_begin_dt = None
+        if len(pages) >= page_limit or len(items) < OPFILEQUERY_PAGE_CAP_HINT or not new_count:
+            return True
+        times = (_recording_progress_time(item) for item in items)
+        last_time = max((value for value in times if value is not None), default=None)
+        if last_time is not None and last_time < day_end_dt:
+            next_begin = last_time + timedelta(seconds=1)
+            if next_begin > previous_begin:
+                page_begin_dt = next_begin
+        return True
+
+    def next_file_query(response: dict[str, Any]) -> str | None:
+        # Only commit complete pages. On a rejected or truncated continuation,
+        # the outer loop can resume at the last confirmed cursor.
+        if _parse_intish(response.get('Ret')) not in (0, 100) or not isinstance(response.get('OPFileQuery'), list):
+            return None
+        if not collect_page(response, continuation=bool(pages)) or page_begin_dt is None:
+            return None
+        return _opfilequery_payload(page_begin_dt.strftime('%Y-%m-%d %H:%M:%S'), end_time)
+
+    while page_begin_dt is not None:
         _raise_if_cancelled(stop_event)
-        if page_begin_dt > day_end_dt:
-            break
+        page_index = len(pages)
         begin_time = page_begin_dt.strftime('%Y-%m-%d %H:%M:%S')
         response, page_meta, good_server = _query_device_recordings_page(
             config=config,
@@ -1761,7 +1811,9 @@ def fetch_device_recordings(
             timeout=timeout,
             server_attempts=_recording_server_attempts(cached_servers, preferred_server),
             stop_event=stop_event,
+            next_file_query=next_file_query if config.fast_recording_list and page_index == 0 else None,
         )
+        _raise_if_cancelled(stop_event)
         last_meta = page_meta
         page_summary: dict[str, Any] = {
             'page': page_index + 1,
@@ -1775,10 +1827,15 @@ def fetch_device_recordings(
                 _save_relay_cache_server(config, good_server)
             except Exception:
                 pass
+        if len(pages) > page_index:
+            for page in pages[page_index:]:
+                page['status_server_override'] = page_summary['status_server_override']
+            continue
         if not isinstance(response, dict):
             page_summary['error'] = page_meta.get('response_error') or page_meta.get('failure') or 'OPFileQuery response not found'
             pages.append(page_summary)
             if recordings_by_key:
+                partial_error = str(page_summary['error'])
                 break
             prefix = 'OPFileQuery response not found'
             if page_meta.get('failure') and not page_meta.get('response_error') and not page_meta.get('cmd_counts'):
@@ -1793,38 +1850,8 @@ def fetch_device_recordings(
                 partial_error = str(page_summary['error'])
                 break
             raise MonitorCaptureError(f'OPFileQuery failed: Ret={ret}')
-        last_success_ret = response.get('Ret')
-
-        page_recordings = _recordings_from_opfilequery(response)
-        new_count = 0
-        for item in page_recordings:
-            key = _recording_key(item)
-            if key in recordings_by_key:
-                continue
-            recordings_by_key[key] = item
-            new_count += 1
-        page_summary.update(
-            {
-                'ret': response.get('Ret'),
-                'count': len(page_recordings),
-                'new_count': new_count,
-            }
-        )
-        pages.append(page_summary)
-        if not page_recordings:
-            break
-        if len(page_recordings) < OPFILEQUERY_PAGE_CAP_HINT:
-            break
-
-        progress_times = [value for value in (_recording_progress_time(item) for item in page_recordings) if value is not None]
-        if not progress_times:
-            break
-        next_begin_dt = max(progress_times) + timedelta(seconds=1)
-        if next_begin_dt <= page_begin_dt:
-            break
-        page_begin_dt = next_begin_dt
-        if new_count == 0:
-            break
+        collect_page(response)
+        pages[-1]['status_server_override'] = page_summary['status_server_override']
 
     recordings = list(recordings_by_key.values())
     recordings.sort(key=lambda item: item.start_time, reverse=True)
@@ -1943,6 +1970,7 @@ def run_recording_playback_stream(
     data_frame_callback: Callable[[bytes, str], bool | None] | None = None,
     attempts: int | None = None,
     capture_seconds: float | None = None,
+    fast_start: bool | None = None,
 ) -> CaptureArtifacts:
     _raise_if_cancelled(stop_event)
     raw_text = _connection_login_text(config)
@@ -1951,6 +1979,8 @@ def run_recording_playback_stream(
         raise MonitorCaptureError('device_id is empty')
     if not recording.start_time:
         raise MonitorCaptureError('recording start_time is empty')
+    if fast_start is None:
+        fast_start = config.fast_recording_start
 
     timeout = 20
     refresh_timeout = max(timeout, 12)
@@ -2075,6 +2105,7 @@ def run_recording_playback_stream(
             encrypted_combine_mode='CONNECT_ALL',
             encrypted_trans_mode='TCP',
             encrypted_followup_frames=playback_followups,
+            fast_recording_start=fast_start and attempt_index == 1,
             encrypted_followup_delay=0.0,
             encrypted_login_followup=encrypted_login_followup,
             encrypted_controller_auto=False,
@@ -2369,6 +2400,14 @@ def run_monitor_live_stream(
             _emit_status(status_callback, state, f'Live attempt {attempt_index}/{attempt_count}')
         session_id = legacy_api.build_session_id()
         progress.emit(f'Live attempt {attempt_index}/{attempt_count} request')
+        # Leave retries on the reference sequence for cameras that require it.
+        fast_live_start = (
+            attempt_index == 1
+            and config.fast_live_start
+            and runtime_mode == legacy_cli.RPS_CHAIN_RUNTIME_EXPERIMENTAL
+            and controller_profile == 'app_reference_first_6611'
+            and os.environ.get('ICSEE_RESPONSE_GATED_FIRST6611', '').strip() != '1'
+        )
         result = chain.run(
             serial_number=serial_number,
             authcode=authcode,
@@ -2424,6 +2463,7 @@ def run_monitor_live_stream(
             plain_handoff_data_frame_callback=_wrapped_data_callback,
             plain_handoff_extend_on_activity=True,
             dynamic_followup_queue=ptz_queue,
+            fast_live_start=fast_live_start,
             progress_callback=progress.emit,
         )
         _check_device_login(config, result)
