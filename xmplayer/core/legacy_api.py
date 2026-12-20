@@ -716,6 +716,7 @@ def select_agent_server_via_query(
     timeout: int,
     ssl_verify: bool,
     user_agent: str,
+    stop_event: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     attempts: list[dict[str, Any]] = []
     selected: dict[str, Any] = {}
@@ -736,6 +737,8 @@ def select_agent_server_via_query(
         payload_body = payload.get("AgentProtocol", {}).get("Body", {})
         for agent_url in access_urls:
             for content_type in content_types:
+                if stop_event is not None and stop_event.is_set():
+                    return attempts, selected, agent_server
                 response = agent_protocol_query(
                     url=agent_url,
                     payload=payload,
@@ -1126,10 +1129,13 @@ def _recv_base64_message(
     timeout: float,
     suffix: bytes,
     max_bytes: int = 4096,
+    stop_event: threading.Event | None = None,
 ) -> tuple[bytes, bytes, str]:
     deadline = time.time() + timeout
     buffer = b""
     while time.time() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            return b"", b"", "cancelled"
         sock.settimeout(max(0.1, min(1.0, deadline - time.time())))
         try:
             chunk = sock.recv(1024)
@@ -3147,12 +3153,19 @@ def run_probe(
         try:
             if ready_event is not None:
                 waited = max(0.0, float(ready_timeout))
-                ready_ok = ready_event.wait(waited)
+                deadline = time.monotonic() + waited
+                while not ready_event.is_set() and time.monotonic() < deadline:
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    ready_event.wait(min(0.1, deadline - time.monotonic()))
                 result["bind_wait"] = {
                     "requested": True,
                     "timeout": waited,
-                    "ready": bool(ready_ok),
+                    "ready": ready_event.is_set(),
                 }
+            if stop_event is not None and stop_event.is_set():
+                result["status"] = "cancelled"
+                return result
             leftover = b""
             sent_followups: list[dict[str, Any]] = []
             followup_send_error: dict[str, Any] | None = None
@@ -3174,7 +3187,7 @@ def run_probe(
                 }
                 result["handshake"].update(sent_info)
                 sock.sendall(handshake_b64)
-                b64_resp, leftover, err = _recv_base64_message(sock, timeout=timeout, suffix=self.suffix)
+                b64_resp, leftover, err = _recv_base64_message(sock, timeout=timeout, suffix=self.suffix, stop_event=stop_event)
                 if not b64_resp:
                     result["handshake"] = {
                         **sent_info,
@@ -3207,6 +3220,8 @@ def run_probe(
 
             def _send_followup_dict(followup: dict[str, Any]) -> bool:
                 nonlocal followup_send_error
+                if stop_event is not None and stop_event.is_set():
+                    return False
                 payload_bytes = bytes(followup.get("payload_bytes") or b"")
                 followup_frame = _build_tcp_frame(
                     msg_type=int(followup.get("msg_type") or 0),
@@ -3260,6 +3275,9 @@ def run_probe(
                 payload=payload,
                 code_endian=code_endian,
             )
+            if stop_event is not None and stop_event.is_set():
+                result["status"] = "cancelled"
+                return result
             sock.sendall(frame)
 
             buffer = leftover
@@ -3368,6 +3386,8 @@ def run_probe(
                 except socket.timeout:
                     timed_out = True
                     chunk = b""
+                if stop_event is not None and stop_event.is_set():
+                    break
                 if not chunk:
                     if pending_followups and (opmonitor_success_seen or media_data_seen):
                         pending_followups = []
@@ -3698,6 +3718,8 @@ class LocalAgentTcpBindProxy:
 
             self.timeline["upstream_connect_started_at"] = time.time()
             self.upstream = _create_tcp_connection((self.upstream_host, self.upstream_port), timeout=self.timeout)
+            if self.stop_event.is_set():
+                return
             self.upstream.settimeout(self.timeout)
             self.timeline["upstream_connected_at"] = time.time()
             self.state = "upstream_connected"
@@ -3945,6 +3967,7 @@ class LocalAgentSdkBindProxy:
             timeout=max(1, int(self.timeout)),
             ssl_verify=self.ssl_verify,
             user_agent=self.user_agent,
+            stop_event=self.stop_event,
         )
         self.access_attempts.extend(attempts)
         if selected:
@@ -3997,12 +4020,16 @@ class LocalAgentSdkBindProxy:
             if not selected:
                 self.state = "selecting_access"
                 selected = self._select_agent_server()
+            if self.stop_event.is_set():
+                return
             if not selected.get("ip") or not int(selected.get("port") or 0):
                 self.state = "error"
                 self.error = "agent_access_no_response"
                 return
 
             self.upstream = _create_tcp_connection((str(selected.get("ip")), int(selected.get("port") or 0)), timeout=self.timeout)
+            if self.stop_event.is_set():
+                return
             self.upstream.settimeout(self.timeout)
             self.state = "upstream_connected"
 
@@ -4366,10 +4393,14 @@ class AgentTcpEncryptedClaimProbe:
         result['stream_encoding'] = 'xor' if xor_key else 'none'
         result['sdk_no_randomstr'] = not bool(xor_key)
         _emit_progress(f"TCP connect request {host}:{port}")
+        prebound_plain_bind_proxy: LocalAgentTcpBindProxy | LocalAgentSdkBindProxy | None = None
         sock = _create_tcp_connection((host, port), timeout=timeout)
         _emit_progress(f"TCP connect response {host}:{port}")
         sock.settimeout(min(float(timeout), 0.2 if dynamic_followup_queue is not None else 1.0))
         try:
+            if stop_event is not None and stop_event.is_set():
+                result["status"] = "cancelled"
+                return result
             leftover = b""
             if skip_handshake:
                 result["handshake"] = {
@@ -4397,7 +4428,7 @@ class AgentTcpEncryptedClaimProbe:
                 result["handshake"].update(sent_info)
                 _emit_progress("TCP 6611 handshake request")
                 sock.sendall(handshake_b64)
-                b64_resp, leftover, err = _recv_base64_message(sock, timeout=handshake_timeout, suffix=self.suffix)
+                b64_resp, leftover, err = _recv_base64_message(sock, timeout=handshake_timeout, suffix=self.suffix, stop_event=stop_event)
                 if not b64_resp:
                     _emit_progress(f"TCP 6611 handshake response failed {err or 'no_response'}")
                     result["handshake"] = {
@@ -4457,6 +4488,9 @@ class AgentTcpEncryptedClaimProbe:
                 cmd=cmd,
             )
             encrypted_frame = tx_cipher.apply(frame) if tx_cipher else frame
+            if stop_event is not None and stop_event.is_set():
+                result["status"] = "cancelled"
+                return result
             _emit_progress(f"TCP OPMonitor Claim request cmd=0x{cmd:04x}")
             sock.sendall(encrypted_frame)
 
@@ -4537,7 +4571,6 @@ class AgentTcpEncryptedClaimProbe:
                     plain_handoff_trigger == "after_second_success_replay",
                 )
             )
-            prebound_plain_bind_proxy: LocalAgentTcpBindProxy | LocalAgentSdkBindProxy | None = None
             prebound_plain_handoff_info: dict[str, Any] = {}
             response_gated_followups = bool(
                 plain_handoff_config
@@ -4603,6 +4636,8 @@ class AgentTcpEncryptedClaimProbe:
                     if bool(plain_handoff_config.get("prime_selector_early", False)):
                         selector_wait_deadline = time.time() + min(3.0, max(0.5, float(selector_timeout_h)))
                         while time.time() < selector_wait_deadline:
+                            if stop_event is not None and stop_event.is_set():
+                                break
                             bind_summary = bind_proxy.summary()
                             if bind_summary.get("selected_access") or bind_summary.get("access_attempts") or bind_summary.get("error"):
                                 break
@@ -4648,8 +4683,9 @@ class AgentTcpEncryptedClaimProbe:
                     timeout=selector_timeout_h,
                     ssl_verify=agent_ssl_verify_h,
                     user_agent=user_agent,
+                    stop_event=stop_event,
                 )
-                if not agent_server_h.get("ip") or not int(agent_server_h.get("port") or 0):
+                if (stop_event is not None and stop_event.is_set()) or not agent_server_h.get("ip") or not int(agent_server_h.get("port") or 0):
                     return {
                         "bind_proxy_mode": bind_proxy_mode,
                         "client_token": handoff_client_token,
@@ -4727,7 +4763,7 @@ class AgentTcpEncryptedClaimProbe:
             def _maybe_prepare_plain_handoff_bind(reason: str) -> bool:
                 nonlocal prebound_plain_handoff_info
                 nonlocal prebound_plain_bind_proxy
-                if not plain_handoff_config or not plain_handoff_prepare_early:
+                if not plain_handoff_config or not plain_handoff_prepare_early or (stop_event is not None and stop_event.is_set()):
                     return False
                 if prebound_plain_bind_proxy is not None or prebound_plain_handoff_info:
                     return False
@@ -4772,7 +4808,7 @@ class AgentTcpEncryptedClaimProbe:
                 nonlocal plain_handoff_join_timeout
                 nonlocal prebound_plain_bind_proxy
                 nonlocal prebound_plain_handoff_info
-                if not plain_handoff_config or plain_handoff_started:
+                if not plain_handoff_config or plain_handoff_started or (stop_event is not None and stop_event.is_set()):
                     return False
                 if not plain_handoff_pending:
                     return False
@@ -4929,6 +4965,8 @@ class AgentTcpEncryptedClaimProbe:
 
             def _send_followup_dict(followup: dict[str, Any]) -> bool:
                 nonlocal followup_send_error
+                if stop_event is not None and stop_event.is_set():
+                    return False
                 followup_cipher, sent_summary = _prepare_followup_send(followup)
                 _emit_progress(f"TCP request {_tcp_progress_payload(sent_summary)}")
                 try:
@@ -5030,6 +5068,8 @@ class AgentTcpEncryptedClaimProbe:
 
             def _send_followup_batch(group: list[dict[str, Any]]) -> bool:
                 nonlocal followup_send_error
+                if stop_event is not None and stop_event.is_set():
+                    return False
                 if not group:
                     return True
                 cipher_frames: list[bytes] = []
@@ -5116,7 +5156,7 @@ class AgentTcpEncryptedClaimProbe:
                     "plain_handoff_agent_server": {},
                     "plain_handoff_probe": {},
                 }
-                if not plain_handoff_config:
+                if not plain_handoff_config or (stop_event is not None and stop_event.is_set()):
                     return handoff_result_bundle
                 plain_session_int = int(runtime_session_id_live) if int(runtime_session_id_live or 0) > 0 else 0x78
                 replay_count_raw = plain_handoff_config.get("claim_replay_count")
@@ -5270,6 +5310,8 @@ class AgentTcpEncryptedClaimProbe:
                             payload_body = handoff_payload.get("AgentProtocol", {}).get("Body", {})
                             for agent_url in agent_urls_h:
                                 for content_type in agent_content_types_h:
+                                    if stop_event is not None and stop_event.is_set():
+                                        return handoff_result_bundle
                                     handoff_res = agent_protocol_query(
                                         url=agent_url,
                                         payload=handoff_payload,
@@ -5322,6 +5364,8 @@ class AgentTcpEncryptedClaimProbe:
                             "protocol_mode": handoff_parsed.get("protocol_mode"),
                         }
                         handoff_round_result["agent_server"] = handoff_server
+                        if stop_event is not None and stop_event.is_set():
+                            return handoff_result_bundle
                         handoff_result = run_local_agent_live_probe(
                             upstream_host=str(handoff_parsed.get("agent_server_ip")),
                             upstream_port=int(handoff_parsed.get("agent_server_port") or 0),
@@ -5432,6 +5476,8 @@ class AgentTcpEncryptedClaimProbe:
                     chunk = b""
                 except (ConnectionAbortedError, ConnectionResetError, OSError) as exc:
                     recv_error = f"{type(exc).__name__}: {exc}"
+                    break
+                if stop_event is not None and stop_event.is_set():
                     break
                 if not chunk:
                     pass
@@ -5988,19 +6034,21 @@ class AgentTcpEncryptedClaimProbe:
                     response_gated_followups_release_pending = False
 
             if plain_handoff_thread is not None:
-                if plain_handoff_live_data_seen.is_set():
-                    while plain_handoff_thread.is_alive() and not (stop_event is not None and stop_event.is_set()):
-                        plain_handoff_thread.join(timeout=0.5)
-                else:
-                    plain_handoff_thread.join(timeout=plain_handoff_join_timeout)
+                # Stop must interrupt the wait even before the first media packet.
+                deadline = time.monotonic() + plain_handoff_join_timeout
+                while plain_handoff_thread.is_alive() and not (stop_event is not None and stop_event.is_set()):
+                    if not plain_handoff_live_data_seen.is_set() and time.monotonic() >= deadline:
+                        break
+                    plain_handoff_thread.join(timeout=0.1)
                 if plain_handoff_thread.is_alive() and not plain_handoff_live_data_seen.is_set():
                     plain_handoff_async_result.setdefault("plain_handoff_probe", {})
                     probe_info = plain_handoff_async_result.get("plain_handoff_probe")
                     if not isinstance(probe_info, dict):
                         probe_info = {}
                         plain_handoff_async_result["plain_handoff_probe"] = probe_info
-                    probe_info.setdefault("status", "timeout")
-                    probe_info.setdefault("error", "plain_handoff_thread_timeout")
+                    cancelled = stop_event is not None and stop_event.is_set()
+                    probe_info.setdefault("status", "cancelled" if cancelled else "timeout")
+                    probe_info.setdefault("error", "cancelled" if cancelled else "plain_handoff_thread_timeout")
                 if plain_handoff_async_result.get("plain_handoff_agent_http"):
                     result["plain_handoff_agent_http"] = plain_handoff_async_result.get("plain_handoff_agent_http") or {}
                 if plain_handoff_async_result.get("plain_handoff_agent_server"):
@@ -6119,6 +6167,8 @@ class AgentTcpEncryptedClaimProbe:
             return result
         finally:
             sock.close()
+            if prebound_plain_bind_proxy is not None:
+                prebound_plain_bind_proxy.close()
 
 
 class RpsLiveChain:
@@ -6235,10 +6285,18 @@ class RpsLiveChain:
             "device_idr_auto_wakeup": bool(device_idr_auto_wakeup),
         }
 
+        def _cancelled() -> bool:
+            if stop_event is None or not stop_event.is_set():
+                return False
+            result["status"] = "cancelled"
+            return True
+
         def _emit_progress(detail: str) -> None:
             if progress_callback is not None:
                 progress_callback(" ".join(str(detail or "").split()))
 
+        if _cancelled():
+            return result
         server_ip = str(status_server_ip or "").strip()
         server_port = str(status_server_port or "").strip()
         if not (server_ip and server_port) and self.preferred_status_server:
@@ -6293,6 +6351,8 @@ class RpsLiveChain:
             server_ip = str(entry.get("ServerIP") or "").strip()
             server_port = str(entry.get("ServerPort") or "").strip()
 
+        if _cancelled():
+            return result
         should_probe_idr_early = bool(plain_handoff or (wakeup_probe_enabled and not baseline_runtime))
         # A usable route is sufficient for playback and file queries. Missing routes and
         # wake-up requests still use the IDR lookup below.
@@ -6386,6 +6446,8 @@ class RpsLiveChain:
             payload_body = agent_payload.get("AgentProtocol", {}).get("Body", {})
             for agent_url in agent_urls:
                 for content_type in agent_content_types:
+                    if _cancelled():
+                        return result
                     service_label = str(payload_body.get("ServiceType") or service_type or "AgentProtocol")
                     _emit_progress(f"AgentProtocol request {service_label} {content_type}")
                     agent_res = agent_protocol_query(
@@ -6432,6 +6494,8 @@ class RpsLiveChain:
             "selected": agent_pick,
             "attempts": agent_attempts,
         }
+        if _cancelled():
+            return result
         agent_parsed = agent_pick.get("parsed") if isinstance(agent_pick.get("parsed"), dict) else {}
         if not agent_parsed.get("agent_server_ip") or not agent_parsed.get("agent_server_port"):
             return result
@@ -6574,6 +6638,8 @@ class RpsLiveChain:
                 current_client_token = client_token
 
                 for enc_attempt_index in range(max_rpscmd_attempts):
+                    if _cancelled():
+                        return result
                     if enc_attempt_index > 0:
                         current_session_id = build_session_id()
                         current_client_token = build_client_token() if rotate_client_token_on_retry else client_token
@@ -6595,6 +6661,8 @@ class RpsLiveChain:
                             payload_body = retry_payload.get("AgentProtocol", {}).get("Body", {})
                             for agent_url in agent_urls:
                                 for content_type in agent_content_types:
+                                    if _cancelled():
+                                        return result
                                     service_label = str(payload_body.get("ServiceType") or service_type or "AgentProtocol")
                                     _emit_progress(f"AgentProtocol retry request {enc_attempt_index + 1} {service_label} {content_type}")
                                     retry_res = agent_protocol_query(
@@ -6657,6 +6725,8 @@ class RpsLiveChain:
                         if not current_parsed.get("agent_server_ip") or not current_parsed.get("agent_server_port"):
                             continue
 
+                    if _cancelled():
+                        return result
                     current_random_str = str(current_parsed.get("random_str") or "")
                     if (not current_random_str
                             and str(current_parsed.get('protocol_mode') or protocol_mode).lower() != 'tcp'):
@@ -6764,6 +6834,8 @@ class RpsLiveChain:
                             "protocol_mode": current_parsed.get("protocol_mode"),
                         }
                         best_agent_server["client_token"] = current_client_token
+                    if _cancelled():
+                        break
                     if _is_encrypted_attempt_alive(enc_result):
                         if current_client_token != client_token:
                             _set_agent_client_uuid(current_client_token)
@@ -6773,7 +6845,7 @@ class RpsLiveChain:
                     result["agent_http"]["selected"] = best_selector_pick
                 if best_agent_server:
                     best_client_token = str(best_agent_server.pop("client_token", "") or "")
-                    if best_client_token and best_client_token != client_token and best_score > 0:
+                    if best_client_token and best_client_token != client_token and best_score > 0 and not _cancelled():
                         _set_agent_client_uuid(best_client_token)
                         result["agent_client_token_rotated"] = True
                         result["agent_client_token_masked"] = _mask_secret(best_client_token, 8, 4)
@@ -6799,6 +6871,8 @@ class RpsLiveChain:
                 }
                 probe_statuses.append("error")
 
+        if _cancelled():
+            return result
         handoff_status = str((((result.get("tcp_encrypted_probe") or {}).get("controller_summary") or {}).get("status")) or "")
         fallback_plain_session_int = 0x78
         encrypted_controller_summary = (
@@ -6857,6 +6931,8 @@ class RpsLiveChain:
                     payload_body = handoff_payload.get("AgentProtocol", {}).get("Body", {})
                     for agent_url in agent_urls:
                         for content_type in agent_content_types:
+                            if _cancelled():
+                                return result
                             handoff_res = agent_protocol_query(
                                 url=agent_url,
                                 payload=handoff_payload,
@@ -6906,6 +6982,8 @@ class RpsLiveChain:
                         "protocol_mode": handoff_parsed.get("protocol_mode"),
                     }
                     handoff_round_result["agent_server"] = handoff_server
+                    if _cancelled():
+                        return result
                     handoff_result = run_local_agent_live_probe(
                         upstream_host=str(handoff_parsed.get("agent_server_ip")),
                         upstream_port=int(handoff_parsed.get("agent_server_port") or 0),
@@ -6975,6 +7053,8 @@ class RpsLiveChain:
             if best_handoff_probe:
                 probe_statuses.append(str(best_handoff_probe.get("status") or ""))
 
+        if _cancelled():
+            return result
         handoff_probe = result.get("tcp_plain_handoff_probe") if isinstance(result.get("tcp_plain_handoff_probe"), dict) else {}
         handoff_opmonitor = (handoff_probe.get("opmonitor") or {}) if isinstance(handoff_probe, dict) else {}
         handoff_response = handoff_opmonitor.get("response") if isinstance(handoff_opmonitor.get("response"), dict) else {}

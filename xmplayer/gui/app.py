@@ -37,24 +37,51 @@ from ..media.live_hevc import LiveXStreamHevcAssembler
 from ..media.saving import SaveError, file_stem, save_message_image, save_recording
 
 
+class _PlaybackSession:
+    """Resources that must never be shared with a subsequent Play request."""
+
+    def __init__(self) -> None:
+        self.cancelled = threading.Event()
+        self.attempt_stop = threading.Event()
+        self.ptz = PtzCommandQueue()
+        self.media_seen = False
+        self.decoder: FFmpegStreamDecoder | None = None
+        self.audio: G711AudioPlayer | None = None
+        self.media_lock = threading.Lock()
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+        self.attempt_stop.set()
+        self.ptz.clear()
+        # A network call or a write to FFmpeg can still be blocking the worker.
+        if self.decoder is not None or self.audio is not None:
+            threading.Thread(target=self.release_media, daemon=True, name='xmplayer-media-stop').start()
+
+    def release_media(self) -> None:
+        with self.media_lock:
+            decoder, self.decoder = self.decoder, None
+            audio, self.audio = self.audio, None
+        try:
+            if audio is not None:
+                audio.stop()
+        finally:
+            if decoder is not None:
+                decoder.stop()
+
+
 def _load_palette(config: MonitorConfig) -> dict[str, str]:
+    palette = {
+        'bg': '#0d131a', 'panel': '#121a22', 'surface': '#080e14', 'border': '#293745',
+        'text': '#e9f0f7', 'muted': '#a3b4c6', 'disabled': '#63778a',
+        'accent': '#107760', 'highlight': '#6ce0bc',
+        'selected': '#173b35', 'soft': '#1c2732', 'warn': '#ffc36a', 'danger': '#ff8985',
+    }
     palette_path = config.project_root / 'xmplayer' / 'assets' / 'monitor_palette.json'
     try:
-        return json.loads(palette_path.read_text(encoding='utf-8'))
-    except Exception:
-        return {
-            'bg': '#0d1117',
-            'panel': '#161b22',
-            'surface': '#05070a',
-            'border': '#2b3440',
-            'text': '#e6edf3',
-            'muted': '#8b949e',
-            'accent': '#2ea043',
-            'warn': '#d29922',
-            'danger': '#f85149',
-            'badge_sd': '#1f6feb',
-            'badge_hd': '#2ea043',
-        }
+        palette.update(json.loads(palette_path.read_text(encoding='utf-8')))
+    except (OSError, ValueError, TypeError):
+        pass
+    return palette
 
 
 def _blend_hex_color(foreground: str, background: str, alpha: float) -> str:
@@ -198,9 +225,18 @@ def _run_gui_session() -> int:
         _show_startup_error('xmplayer cannot start yet\n\n' + '\n'.join(f'- {item}' for item in issues))
         return 1
 
+    app = _create_monitor_app(config)
+    app.mainloop()
+    return 2 if app._restart_app else 0
+
+
+def _create_monitor_app(config: MonitorConfig):
     import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
-    from PIL import Image, ImageDraw, ImageTk
+    from tkinter import filedialog, messagebox
+    from PIL import Image, ImageTk
+    from .archive import ArchivePanel, duration_text
+    from .controls import Controls
+    from .events import EventCard, day_heading, event_time
     from .wifi import CameraWifiDialog
 
     palette = _load_palette(config)
@@ -212,12 +248,8 @@ def _run_gui_session() -> int:
             self.palette = palette
             self.Image = Image
             self.ImageTk = ImageTk
-            save_icon = Image.new('RGBA', (24, 24))
-            save_icon_draw = ImageDraw.Draw(save_icon)
-            save_icon_draw.line((12, 3, 12, 15), fill=self.palette['text'], width=2)
-            save_icon_draw.line((7, 10, 12, 15, 17, 10), fill=self.palette['text'], width=2)
-            save_icon_draw.line((4, 17, 4, 21, 20, 21, 20, 17), fill=self.palette['text'], width=2)
-            self._message_save_icon = ImageTk.PhotoImage(save_icon)
+            self.ui = Controls(self, palette)
+            self.minsize(self.ui.px(720), self.ui.px(440))
             self.title(f"xmplayer - {config.device_name}")
             self.geometry(f"{config.window.width}x{config.window.height}")
             self.configure(bg=self.palette['bg'])
@@ -229,19 +261,16 @@ def _run_gui_session() -> int:
 
             self._ui_queue: queue.Queue[tuple[str, Any, Any]] = queue.Queue()
             self._worker: threading.Thread | None = None
+            self._cancelled_workers: set[threading.Thread] = set()
             self._recordings_worker: threading.Thread | None = None
             self._messages_worker: threading.Thread | None = None
             self._download_worker: threading.Thread | None = None
             self._download_stop_event = threading.Event()
-            self._recording_action_buttons: list[Any] = []
-            self._recording_download_views: dict[tuple[str, str, str, int], dict[str, Any]] = {}
             self._download_recording_key: tuple[str, str, str, int] | None = None
             self._save_directory = Path.home() / 'Downloads'
             if not self._save_directory.is_dir():
                 self._save_directory = Path.home()
-            self._stop_event = threading.Event()
-            self._decoder: FFmpegStreamDecoder | None = None
-            self._audio_player: G711AudioPlayer | None = None
+            self._playback = _PlaybackSession()
             self._last_source_image = None
             self._last_pil_image = None
             self._last_tk_image = None
@@ -258,7 +287,6 @@ def _run_gui_session() -> int:
             self._messages_generation = 0
             self._button_widgets: dict[str, Any] = {}
             self._section_buttons: dict[str, Any] = {}
-            self._section_pages: dict[str, Any] = {}
             self._active_section = 'live'
             self._closing = False
             self._restart_app = False
@@ -279,8 +307,9 @@ def _run_gui_session() -> int:
             self._startup_progress_display_value = 0.0
             self._startup_progress_pulse = 0.0
             self._startup_progress_after_id: str | None = None
-            self._message_thumb_images: list[Any] = []
-            self._message_thumb_hosts: dict[int, Any] = {}
+            self._message_cards: dict[int, EventCard] = {}
+            self._message_resize_id: str | None = None
+            self._message_list_width = 0
             self._message_thumb_refs: dict[int, list[Any]] = {}
             self._message_full_images: dict[tuple[int, int], Any] = {}
             self._message_image_data: dict[tuple[int, int], tuple[bytes, str]] = {}
@@ -295,162 +324,91 @@ def _run_gui_session() -> int:
             self._message_viewer_label: Any | None = None
             self._message_viewer_zoom = 1.0
             self._message_viewer_zoom_var: Any | None = None
-            self._ptz_queue = PtzCommandQueue()
             self._ptz_panel_visible = False
-            self._payload_activity_seen = False
-            self._video_material_seen = False
             self._rendered_frame_count = 0
             self._recording_playback_started_at = 0.0
-            self._playback_banner_packed = False
+            self._last_elapsed = -1
+            self._notice_after_id = None
+            self._control_state = None
 
             self._build_ui()
             self.protocol('WM_DELETE_WINDOW', self._on_close)
             self.bind('<Escape>', self._on_escape)
+            self.bind('<F11>', lambda _event: self._toggle_fullscreen() if self._message_viewer is None else None)
             self._poll_after_id = self.after(80, self._poll_queue)
             self._playback_after_id = self.after(self._frame_interval_ms, self._playback_tick)
-            self._update_quality_badge()
             self._set_state('Idle', 'Ready to start')
             if config.window.start_fullscreen:
                 self.after_idle(self._toggle_fullscreen)
 
         def _build_ui(self) -> None:
-            header = tk.Frame(self, bg=self.palette['panel'], bd=0, highlightthickness=1, highlightbackground=self.palette['border'])
-            self.header = header
-            header.pack(fill='x', padx=18, pady=(18, 10))
-            left = tk.Frame(header, bg=self.palette['panel'])
-            left.pack(side='left', fill='x', expand=True, padx=16, pady=14)
-            tk.Label(left, text=self.config_data.device_name, fg=self.palette['text'], bg=self.palette['panel'], font=('Segoe UI Semibold', 18)).pack(anchor='w')
-            mode_row = tk.Frame(left, bg=self.palette['panel'])
-            mode_row.pack(anchor='w', fill='x', pady=(8, 0))
-            self.mode_var = tk.StringVar(value='LIVE')
-            self.mode_badge = tk.Label(
-                mode_row,
-                textvariable=self.mode_var,
-                fg='white',
-                bg=self.palette['accent'],
-                font=('Segoe UI Semibold', 9),
-                padx=10,
-                pady=4,
-            )
-            self.mode_badge.pack(side='left')
-            self.mode_detail_var = tk.StringVar(value='Camera live stream')
-            self.mode_detail_label = tk.Label(
-                mode_row,
-                textvariable=self.mode_detail_var,
-                fg=self.palette['muted'],
-                bg=self.palette['panel'],
-                font=('Segoe UI', 10),
-            )
-            self.mode_detail_label.pack(side='left', padx=(10, 0))
+            p, ui, px = self.palette, self.ui, self.ui.px
+            self.header = tk.Frame(self, bg=p['panel'], padx=px(16), pady=px(11))
+            self.header.pack(fill='x')
             self.status_var = tk.StringVar(value='Idle')
-            self.detail_var = tk.StringVar(value='Ready to start')
-            self.status_label = tk.Label(left, textvariable=self.status_var, fg=self.palette['accent'], bg=self.palette['panel'], font=('Segoe UI', 11, 'bold'))
-            self.status_label.pack(anchor='w', pady=(6, 0))
-            self.detail_label = tk.Label(left, textvariable=self.detail_var, fg=self.palette['muted'], bg=self.palette['panel'], font=('Segoe UI', 10))
-            self.detail_label.pack(anchor='w')
+            self.detail_var = tk.StringVar()
+            self.settings_button = ui.button(self.header, self._open_settings, icon='settings', tip='Settings', size=20)
+            self.settings_button.pack(side='right')
+            self.status_label = tk.Label(self.header, textvariable=self.status_var, bg=p['panel'],
+                                         fg=p['muted'], font=('Segoe UI', 10))
+            self.status_label.pack(side='right', padx=px(12))
+            ui.hint(self.status_label, self.detail_var.get)
+            self.settings = tk.Menu(self, tearoff=False, bg=p['soft'], fg=p['text'],
+                                    activebackground=p['selected'], activeforeground=p['highlight'])
+            mode = 'Cloud ID' if config.connection_mode == 'cloud_id' else 'App account'
+            self.settings.add_command(label=f'Connection...   ({mode})', command=self._change_connection)
+            self.settings.add_command(label='Camera Wi-Fi...', command=self._open_wifi_settings)
+            self.settings.add_separator()
+            self.settings.add_command(label='Fullscreen     F11', command=self._toggle_fullscreen)
 
-            right = tk.Frame(header, bg=self.palette['panel'])
-            right.pack(side='right', padx=16, pady=14)
-            self.quality_var = tk.StringVar(value=self._current_quality.upper())
-            self.quality_badge = tk.Label(right, textvariable=self.quality_var, fg='white', bg=self.palette['badge_sd'], font=('Segoe UI', 10, 'bold'), padx=12, pady=6)
-            self.quality_badge.pack(anchor='e')
-            tk.Label(right, text='Cloud ID' if config.connection_mode == 'cloud_id' else 'App account',
-                     fg=self.palette['muted'], bg=self.palette['panel'],
-                     font=('Segoe UI', 9)).pack(anchor='e', pady=(6, 0))
-
-            tabbar = tk.Frame(self, bg=self.palette['bg'])
-            self.tabbar = tabbar
-            tabbar.pack(fill='x', padx=18, pady=(0, 10))
-            for key, label in (
-                ('live', 'Live'),
-                ('recordings', 'Recordings'),
-                ('messages', 'Messages'),
-            ):
-                btn = tk.Button(
-                    tabbar,
-                    text=label,
-                    command=lambda name=key: self._show_section(name),
-                    relief='flat',
-                    bd=0,
-                    padx=20,
-                    pady=10,
-                    bg=self.palette['panel'],
-                    fg=self.palette['muted'],
-                    activebackground=self.palette['border'],
-                    activeforeground=self.palette['text'],
-                    font=('Segoe UI Semibold', 11),
-                )
-                btn.pack(side='left', padx=(0, 8))
-                self._section_buttons[key] = btn
+            brand = tk.Label(self.header, image=ui.icon('video', 'highlight', 23), bg=p['panel'])
+            brand.pack(side='left', padx=(0, px(8)))
+            self.device_label = tk.Label(self.header, text=config.device_name, font=('Segoe UI Semibold', 13),
+                                         anchor='w', bg=p['panel'], fg=p['text'], padx=0)
+            self.device_label.pack(side='left', padx=(0, px(28)))
+            ui.hint(self.device_label, config.device_name)
+            self.header.bind('<Configure>', self._fit_header)
+            for key, label in (('live', 'Live'), ('recordings', 'Archive'), ('messages', 'Events')):
+                button = ui.button(self.header, lambda name=key: self._show_section(name),
+                                   text=label, icon=key, padx=12, variant='Tab')
+                button.pack(side='left', padx=px(2))
+                self._section_buttons[key] = button
                 if key == 'messages' and config.connection_mode == 'cloud_id':
-                    btn.configure(state='disabled')
+                    ui.set_enabled(button, False)
+                    ui.hint(button, 'Events require an app account')
 
-            connection_button = tk.Button(
-                tabbar, text='Connection...', command=self._change_connection,
-                relief='flat', bd=0, padx=16, pady=10,
-                bg=self.palette['panel'], fg=self.palette['text'],
-                activebackground=self.palette['border'], activeforeground=self.palette['text'],
-                font=('Segoe UI Semibold', 11))
-            connection_button.pack(side='right', padx=(8, 0))
-            self._button_widgets['Connection'] = connection_button
+            self.section_host = tk.Frame(self, bg=p['border'])
+            self.section_host.pack(fill='both', expand=True, pady=(1, 0))
+            self.workspace = tk.Frame(self.section_host, bg=p['border'])
+            self.workspace.pack(fill='both', expand=True)
+            self.sidebar = tk.Frame(self.workspace, width=px(300), bg=p['panel'])
+            self.sidebar.pack_propagate(False)
+            self.workspace.bind('<Configure>', self._fit_sidebar)
+            live_page = tk.Frame(self.workspace, bg=p['panel'])
+            live_page.pack(fill='both', expand=True)
+            self.player_page = live_page
+            self.toolbar = tk.Frame(live_page, bg=p['panel'], padx=px(10), pady=px(8))
+            self.toolbar.pack(side='bottom', fill='x')
+            self._build_toolbar()
 
-            tk.Button(
-                tabbar, text='Camera Wi-Fi', command=self._open_wifi_settings,
-                relief='flat', bd=0, padx=20, pady=10,
-                bg=self.palette['panel'], fg=self.palette['text'],
-                activebackground=self.palette['border'], activeforeground=self.palette['text'],
-                font=('Segoe UI Semibold', 11),
-            ).pack(side='right')
-
-            self.section_host = tk.Frame(self, bg=self.palette['bg'])
-            self.section_host.pack(fill='both', expand=True, padx=18, pady=(0, 18))
-
-            live_page = tk.Frame(self.section_host, bg=self.palette['bg'])
-            self._section_pages['live'] = live_page
-
-            self.playback_banner = tk.Frame(live_page, bg='#21190c', highlightthickness=1, highlightbackground=self.palette['warn'])
-            self.playback_banner_var = tk.StringVar(value='')
-            self.playback_banner_label = tk.Label(
-                self.playback_banner,
-                textvariable=self.playback_banner_var,
-                fg=self.palette['text'],
-                bg='#21190c',
-                font=('Segoe UI Semibold', 11),
-                anchor='w',
-                padx=14,
-                pady=10,
-            )
-            self.playback_banner_label.pack(fill='x')
-
-            self.video_frame = tk.Frame(live_page, bg=self.palette['surface'], highlightthickness=1, highlightbackground=self.palette['border'])
-            self.video_frame.pack(fill='both', expand=True, pady=(0, 10))
-            self.video_label = tk.Label(self.video_frame, bg=self.palette['surface'], bd=0, highlightthickness=0)
+            self.video_frame = tk.Frame(live_page, bg=p['surface'])
+            self.video_frame.pack(fill='both', expand=True)
+            self.video_frame.pack_propagate(False)
+            self.video_label = tk.Label(self.video_frame, bg=p['surface'], bd=0, highlightthickness=0)
             self.video_label.pack(fill='both', expand=True)
             self.video_frame.bind('<Configure>', self._schedule_video_redraw)
-            self.video_mode_var = tk.StringVar(value='LIVE')
-            self.video_mode_badge = tk.Label(
-                self.video_frame,
-                textvariable=self.video_mode_var,
-                fg='white',
-                bg=self.palette['accent'],
-                font=('Segoe UI Semibold', 10),
-                padx=12,
-                pady=5,
-            )
-            self.video_mode_badge.place(relx=0.012, rely=0.018, anchor='nw')
-            self.overlay_var = tk.StringVar(value='Idle')
-            self.overlay_bg = _blend_hex_color(self.palette['panel'], self.palette['surface'], 0.62)
-            self.overlay = tk.Label(
-                self.video_frame,
-                textvariable=self.overlay_var,
-                fg=self.palette['text'],
-                bg=self.overlay_bg,
-                font=('Segoe UI Semibold', 18),
-                padx=24,
-                pady=16,
-                justify='center',
-            )
-            self.overlay.place(relx=0.5, rely=0.5, anchor='center')
+            self.video_label.bind('<Double-Button-1>', lambda _event: self._toggle_fullscreen())
+            self.video_mode_var = tk.StringVar()
+            self.video_mode_badge = tk.Label(self.video_frame, textvariable=self.video_mode_var,
+                                             bg=p['panel'], font=('Segoe UI Semibold', 9), padx=px(10), pady=px(5))
+            self.overlay_var = tk.StringVar()
+            self.overlay_bg = p['panel']
+            self.overlay = tk.Label(self.video_frame, textvariable=self.overlay_var, fg=p['text'],
+                                    bg=p['surface'], font=('Segoe UI Semibold', 12),
+                                    compound='top', pady=px(14), padx=px(18), justify='center')
+            self.overlay.bind('<Button-1>', self._overlay_click)
+            self.notice = tk.Label(self.video_frame, bg=p['selected'], fg=p['highlight'],
+                                   font=('Segoe UI', 10), padx=px(15), pady=px(9))
             self.startup_progress = tk.Frame(self.video_frame, bg=self.palette['panel'], highlightthickness=1, highlightbackground=self.palette['border'])
             self.startup_progress_var = tk.StringVar(value='')
             self.startup_progress_percent_var = tk.StringVar(value='')
@@ -489,45 +447,78 @@ def _run_gui_session() -> int:
             )
             self._build_ptz_panel()
 
-            toolbar = tk.Frame(live_page, bg=self.palette['panel'], highlightthickness=1, highlightbackground=self.palette['border'])
-            self.toolbar = toolbar
-            toolbar.pack(fill='x')
-            buttons = [
-                ('Play', self._on_play, 'normal'),
-                ('Stop', self._on_stop, 'normal'),
-                ('Reconnect', self._on_reconnect, 'normal'),
-                ('SD', self._set_sd, 'normal'),
-                ('HD', self._set_hd, 'normal'),
-                ('Layout', self._toggle_video_layout, 'normal'),
-                ('Fullscreen', self._toggle_fullscreen, 'normal'),
-                ('Screenshot', self._save_screenshot, 'normal'),
-                ('Voice', None, 'disabled'),
-                ('Intercom', None, 'disabled'),
-                ('PTZ', self._toggle_ptz_panel, 'normal'),
-            ]
-            for text, cmd, state in buttons:
-                btn = tk.Button(
-                    toolbar,
-                    text=text,
-                    command=cmd,
-                    state=state,
-                    relief='flat',
-                    bd=0,
-                    padx=14,
-                    pady=10,
-                    bg=self.palette['panel'],
-                    fg=self.palette['text'] if state == 'normal' else self.palette['muted'],
-                    activebackground=self.palette['border'],
-                    activeforeground=self.palette['text'],
-                    disabledforeground=self.palette['muted'],
-                    font=('Segoe UI', 10, 'bold' if text in {'Play', 'Reconnect'} else 'normal'),
-                )
-                btn.pack(side='left', padx=6, pady=10)
-                self._button_widgets[text] = btn
-
-            self._section_pages['recordings'] = self._build_recordings_page(self.section_host)
-            self._section_pages['messages'] = self._build_messages_page(self.section_host)
+            self.archive = ArchivePanel(
+                self.sidebar, self.section_host, ui, refresh=self._refresh_recordings,
+                play=self._on_recording_play, save=self._save_recording, cancel=self._cancel_recording_save,
+            )
+            self.events = self._build_messages_page(self.sidebar)
             self._show_section('live')
+
+        def _build_toolbar(self) -> None:
+            ui, px, p = self.ui, self.ui.px, self.palette
+            bar = self.toolbar
+            for key, icon, command, tip in (
+                ('Play', 'play-disc', self._on_play, 'Start live view'),
+                ('Stop', 'stop-disc', self._on_stop, 'Stop playback'),
+                ('Reconnect', 'refresh', self._on_reconnect, 'Reconnect or restart recording'),
+                ('Fullscreen', 'fullscreen', self._toggle_fullscreen, 'Fullscreen (F11)'),
+                ('Screenshot', 'screenshot', self._save_screenshot, 'Save screenshot'),
+                ('Layout', self._video_layout, self._toggle_video_layout, 'Switch horizontal / vertical layout'),
+                ('PTZ', 'ptz', self._toggle_ptz_panel, 'Pan and tilt'),
+            ):
+                primary = key in ('Play', 'Stop')
+                button = ui.button(bar, command, icon=icon, tip=tip, size=34 if primary else 19,
+                                   padx=2 if primary else 10, pady=1 if primary else 8,
+                                   tone='highlight' if key == 'Play' else 'text')
+                button.pack(side='left' if key in ('Play', 'Stop', 'Reconnect') else 'right', padx=px(1))
+                self._button_widgets[key] = button
+            tk.Frame(bar, bg=p['border'], width=1, height=px(22)).pack(side='left', padx=px(10))
+            self.quality_switch = tk.Frame(bar, bg=p['panel'])
+            for name, command in (('SD', self._set_sd), ('HD', self._set_hd)):
+                btn = ui.button(self.quality_switch, command, text=name, tip=f'{name} live stream', variant='Tab')
+                btn.pack(side='left')
+                self._button_widgets[name] = btn
+            self.clip_info = tk.Frame(bar, bg=p['panel'])
+            self.clip_time = tk.Label(self.clip_info, bg=p['panel'], fg=p['text'], font=('Segoe UI', 10))
+            self.clip_time.pack(side='left', padx=(0, px(10)))
+            self.clip_track = tk.Frame(self.clip_info, bg=p['border'], height=px(4))
+            self.clip_track.pack(side='left', fill='x', expand=True, padx=(0, px(12)))
+            self.clip_fill = tk.Frame(self.clip_track, bg=p['highlight'])
+
+        def _fit_header(self, event) -> None:
+            from tkinter import font
+            face = font.Font(font=self.device_label.cget('font'))
+            limit = min(self.ui.px(300), max(self.ui.px(105), event.width - self.ui.px(560)))
+            name = self.config_data.device_name
+            if face.measure(name) > limit:
+                name = name[:80]
+                while name and face.measure(name + '…') > limit:
+                    name = name[:-1]
+                name += '…'
+            self.device_label.configure(text=name)
+
+        def _fit_sidebar(self, event) -> None:
+            px = self.ui.px
+            width = max(px(269), min(px(355), int(event.width * 0.255)))
+            self.sidebar.configure(width=width)
+
+        def _open_settings(self) -> None:
+            self.settings.entryconfigure(0, state='disabled' if self._connection_busy() or self._restart_pending else 'normal')
+            self.settings.entryconfigure(1, state='disabled' if self._download_worker_alive() else 'normal')
+            self.ui.hide_hint()
+            b = self.settings_button
+            try:
+                self.settings.tk_popup(b.winfo_rootx() + b.winfo_width() - self.settings.winfo_reqwidth(),
+                                       b.winfo_rooty() + b.winfo_height())
+            finally:
+                self.settings.grab_release()
+
+        def _overlay_click(self, _event) -> None:
+            if self._status in {'Idle', 'No video', 'Error'} and not self._download_worker_alive():
+                if self._current_recording:
+                    self._on_reconnect()
+                elif self._active_section != 'recordings' or self._fullscreen:
+                    self._on_play()
 
         def _change_connection(self) -> None:
             if self._connection_busy():
@@ -542,7 +533,7 @@ def _run_gui_session() -> int:
                 self._on_close()
 
         def _connection_busy(self) -> bool:
-            return self._worker_alive() or any(
+            return bool(self._playback_workers()) or any(
                 worker is not None and worker.is_alive()
                 for worker in (self._recordings_worker, self._messages_worker, self._download_worker))
 
@@ -610,80 +601,45 @@ def _run_gui_session() -> int:
                 self._hide_ptz_panel()
                 return
             try:
-                code = self._ptz_queue.enqueue_pulse(direction, hold=hold, label=direction)
+                code = self._playback.ptz.enqueue_pulse(direction, hold=hold, label=direction)
             except Exception as exc:  # noqa: BLE001
                 self._set_state('Error', f'PTZ command failed: {exc}')
                 return
-            self.detail_var.set(f'PTZ {direction} queued code={code}')
+            self.detail_var.set(f'PTZ {direction}')
             self.overlay.place_forget()
 
         def _show_section(self, section: str) -> None:
-            section = section if section in self._section_pages else 'live'
+            if section not in self._section_buttons:
+                section = 'live'
+            if section == 'messages' and self.config_data.connection_mode == 'cloud_id':
+                return
             self._active_section = section
-            for page in self._section_pages.values():
-                page.pack_forget()
-            self._section_pages[section].pack(fill='both', expand=True)
             for key, button in self._section_buttons.items():
-                selected = key == section
-                button.configure(
-                    bg=self.palette['accent'] if selected else self.palette['panel'],
-                    fg='white' if selected else self.palette['muted'],
-                )
+                self.ui.select(button, key == section)
+            self._sync_sidebar()
             if section == 'recordings' and not self._recordings_loaded:
                 self._refresh_recordings()
-            if section == 'messages' and not self._messages_loaded:
+            elif section == 'messages' and not self._messages_loaded:
                 self._refresh_messages()
+            elif section == 'live' and self._current_recording is not None:
+                # The Live tab is an explicit switch away from recording playback.
+                self._current_recording = None
+                self._start_session(reconnect=True, recording=None)
+            self._update_mode_chrome()
 
-        def _build_recordings_page(self, parent):
-            page = tk.Frame(parent, bg=self.palette['bg'])
-            shell = tk.Frame(page, bg=self.palette['panel'], highlightthickness=1, highlightbackground=self.palette['border'])
-            shell.pack(fill='both', expand=True)
-
-            top = tk.Frame(shell, bg=self.palette['panel'])
-            top.pack(fill='x', padx=18, pady=(18, 8))
-            tk.Label(top, text='Today', fg=self.palette['text'], bg=self.palette['panel'], font=('Segoe UI Semibold', 16)).pack(side='left')
-            self.recordings_count_var = tk.StringVar(value='Recordings: 0')
-            refresh = tk.Button(
-                top,
-                text='Refresh',
-                command=self._refresh_recordings,
-                relief='flat',
-                bd=0,
-                padx=12,
-                pady=6,
-                bg=self.palette['accent'],
-                fg='white',
-                activebackground=self.palette['border'],
-                activeforeground=self.palette['text'],
-                font=('Segoe UI Semibold', 10),
-            )
-            refresh.pack(side='right')
-            self.recordings_refresh_button = refresh
-            tk.Label(top, textvariable=self.recordings_count_var, fg=self.palette['muted'], bg=self.palette['panel'], font=('Segoe UI', 10)).pack(side='right', padx=14)
-
-            self.recordings_status_var = tk.StringVar(value='')
-
-            body_shell = tk.Frame(shell, bg=self.palette['surface'])
-            body_shell.pack(fill='both', expand=True, padx=18, pady=(0, 18))
-            self.recordings_canvas = tk.Canvas(body_shell, bg=self.palette['surface'], highlightthickness=0, bd=0)
-            self.recordings_scrollbar = tk.Scrollbar(body_shell, orient='vertical', command=self.recordings_canvas.yview)
-            self.recordings_canvas.configure(yscrollcommand=self.recordings_scrollbar.set)
-            self.recordings_scrollbar.pack(side='right', fill='y')
-            self.recordings_canvas.pack(side='left', fill='both', expand=True)
-            self.recordings_body = tk.Frame(self.recordings_canvas, bg=self.palette['surface'])
-            self._recordings_body_window = self.recordings_canvas.create_window((0, 0), window=self.recordings_body, anchor='nw')
-            self.recordings_body.bind(
-                '<Configure>',
-                lambda _event: self.recordings_canvas.configure(scrollregion=self.recordings_canvas.bbox('all')),
-            )
-            self.recordings_canvas.bind(
-                '<Configure>',
-                lambda event: self.recordings_canvas.itemconfigure(self._recordings_body_window, width=event.width),
-            )
-            self.recordings_canvas.bind('<Enter>', lambda _event: self.bind_all('<MouseWheel>', self._on_recordings_mousewheel))
-            self.recordings_canvas.bind('<Leave>', lambda _event: self.unbind_all('<MouseWheel>'))
-            self._render_recordings([])
-            return page
+        def _sync_sidebar(self) -> None:
+            self.archive.strip.pack_forget()
+            self.archive.pack_forget()
+            self.events.pack_forget()
+            self.sidebar.pack_forget()
+            if self._fullscreen or self._active_section == 'live':
+                return
+            self.sidebar.pack(side='right', fill='y', padx=(1, 0), before=self.player_page)
+            if self._active_section == 'recordings':
+                self.archive.pack(fill='both', expand=True)
+                self.archive.strip.pack(side='bottom', fill='x', pady=(1, 0), before=self.workspace)
+            else:
+                self.events.pack(fill='both', expand=True)
 
         def _recordings_worker_alive(self) -> bool:
             return self._recordings_worker is not None and self._recordings_worker.is_alive()
@@ -691,25 +647,18 @@ def _run_gui_session() -> int:
         def _download_worker_alive(self) -> bool:
             return self._download_worker is not None and self._download_worker.is_alive()
 
-        def _on_recordings_mousewheel(self, event) -> None:
-            delta = int(-1 * (event.delta / 120)) if getattr(event, 'delta', 0) else 0
-            if delta == 0:
-                delta = -1 if getattr(event, 'delta', 0) > 0 else 1
-            self.recordings_canvas.yview_scroll(delta, 'units')
-
         def _refresh_recordings(self) -> None:
             if self._closing or self._recordings_worker_alive() or self._download_worker_alive():
                 return
             self._recordings_loaded = True
-            self.recordings_count_var.set('Recordings: ...')
-            self.recordings_refresh_button.configure(state='disabled')
-            self._render_recordings([], empty_text='Loading recordings...')
+            self.archive.show_loading()
             self._recordings_generation += 1
             generation = self._recordings_generation
+            day = datetime.combine(self.archive.day, datetime.min.time())
 
             def _worker() -> None:
                 try:
-                    recordings, meta = fetch_device_recordings(self.config_data, timeout=20)
+                    recordings, meta = fetch_device_recordings(self.config_data, day=day, timeout=20)
                     self._ui_queue.put(('recordings', recordings, {'meta': meta, 'generation': generation}))
                 except Exception as exc:  # noqa: BLE001
                     self._ui_queue.put(('recordings_error', str(exc), {'generation': generation}))
@@ -717,20 +666,10 @@ def _run_gui_session() -> int:
             self._recordings_worker = threading.Thread(target=_worker, daemon=True, name='xmplayer-recordings-worker')
             self._recordings_worker.start()
 
-        def _format_recording_duration(self, seconds: int) -> str:
-            value = max(int(seconds or 0), 0)
-            minutes, sec = divmod(value, 60)
-            hours, minutes = divmod(minutes, 60)
-            if hours:
-                return f'{hours:d}:{minutes:02d}:{sec:02d}'
-            return f'{minutes:d}:{sec:02d}'
-
         def _save_recording(self, recording: RecordingItem) -> None:
             if self._closing or self._download_worker_alive():
                 return
             download_key = _recording_key(recording)
-            if download_key not in self._recording_download_views:
-                return
             self._download_recording_key = download_key
             if self._wifi_dialog is not None and self._wifi_dialog.winfo_exists():
                 self._set_recording_save_progress(0, 'Close Camera Wi-Fi before saving a recording.',
@@ -748,7 +687,7 @@ def _run_gui_session() -> int:
                 return
             destination = Path(selected)
             self._save_directory = destination.parent
-            previous_worker = self._worker
+            previous_workers = self._playback_workers()
             self._on_stop()
             self._download_stop_event = threading.Event()
             cancel = self._download_stop_event
@@ -763,7 +702,7 @@ def _run_gui_session() -> int:
             def worker() -> None:
                 try:
                     deadline = time.monotonic() + 30
-                    while previous_worker is not None and previous_worker.is_alive():
+                    while any(worker.is_alive() for worker in previous_workers):
                         if cancel.wait(0.1):
                             raise MonitorCancelled('Saving cancelled')
                         if time.monotonic() >= deadline:
@@ -782,7 +721,7 @@ def _run_gui_session() -> int:
             # window is closed while a network request is returning.
             self._download_worker = threading.Thread(target=worker, name='xmplayer-recording-save')
             self._download_worker.start()
-            self._update_controls()
+            self._set_state('Idle', 'Saving recording')
 
         def _cancel_recording_save(self) -> None:
             self._download_stop_event.set()
@@ -791,220 +730,85 @@ def _run_gui_session() -> int:
         def _set_recording_save_progress(self, value: float | None, text: str, *,
                                          key: tuple[str, str, str, int] | None = None,
                                          color: str | None = None, active: bool = True) -> None:
-            key = key if key is not None else self._download_recording_key
-            view = self._recording_download_views.get(key)
-            if view is None:
+            if key is not None and key != self._download_recording_key:
                 return
-            view['panel'].pack(fill='x', padx=14, pady=(0, 12))
-            view['text'].set(text)
-            view['label'].configure(fg=color or self.palette['text'])
-            if active:
-                view['cancel'].pack(side='right', padx=(10, 0))
-                cancelling = key == self._download_recording_key and self._download_stop_event.is_set()
-                view['cancel'].configure(state='disabled' if cancelling else 'normal')
-            else:
-                view['cancel'].pack_forget()
-            bar = view['progress']
-            if value is None:
-                if str(bar.cget('mode')) != 'indeterminate':
-                    bar.configure(mode='indeterminate')
-                    bar.start(15)
-            else:
-                bar.stop()
-                bar.configure(mode='determinate', value=min(100, max(0, value)))
-
-        def _render_recordings(
-            self,
-            recordings: list[RecordingItem],
-            *,
-            empty_text: str = 'No recordings yet',
-        ) -> None:
-            scroll_position = 0.0
-            try:
-                scroll_position = float(self.recordings_canvas.yview()[0])
-            except Exception:
-                scroll_position = 0.0
-            for child in self.recordings_body.winfo_children():
-                child.destroy()
-            self._recording_action_buttons.clear()
-            self._recording_download_views.clear()
-            if not recordings:
-                empty = tk.Frame(self.recordings_body, bg=self.palette['surface'])
-                empty.pack(fill='both', expand=True)
-                tk.Label(
-                    empty,
-                    text=empty_text,
-                    fg=self.palette['muted'],
-                    bg=self.palette['surface'],
-                    font=('Segoe UI Semibold', 14),
-                ).pack(anchor='center', expand=True)
-                self.recordings_canvas.configure(scrollregion=self.recordings_canvas.bbox('all'))
-                return
-            for item in recordings:
-                card = tk.Frame(self.recordings_body, bg=self.palette['panel'], highlightthickness=1, highlightbackground=self.palette['border'])
-                card.pack(fill='x', padx=18, pady=(18, 0))
-                row = tk.Frame(card, bg=self.palette['panel'])
-                row.pack(fill='x', padx=14, pady=12)
-                icon = tk.Label(row, text='>', fg='white', bg=self.palette['badge_sd'], font=('Segoe UI Semibold', 11), width=2)
-                icon.pack(side='left', padx=(0, 12))
-                text_box = tk.Frame(row, bg=self.palette['panel'])
-                text_box.pack(side='left', fill='x', expand=True)
-                tk.Label(text_box, text=item.title, fg=self.palette['text'], bg=self.palette['panel'], font=('Segoe UI Semibold', 12)).pack(anchor='w')
-                period = f'{item.start_time}  ->  {item.end_time}' if item.end_time else item.start_time
-                tk.Label(text_box, text=period, fg=self.palette['muted'], bg=self.palette['panel'], font=('Segoe UI', 10)).pack(anchor='w', pady=(2, 0))
-                detail_parts = []
-                if item.duration_seconds:
-                    detail_parts.append(f'duration {self._format_recording_duration(item.duration_seconds)}')
-                if item.file_length:
-                    detail_parts.append(f'{item.file_length} KB')
-                if item.file_name:
-                    detail_parts.append(item.file_name)
-                if detail_parts:
-                    tk.Label(text_box, text=' · '.join(detail_parts), fg=self.palette['muted'], bg=self.palette['panel'], font=('Segoe UI', 9)).pack(anchor='w', pady=(2, 0))
-                save_button = tk.Button(
-                    row, text='Save', command=lambda selected=item: self._save_recording(selected),
-                    state='disabled' if self._download_worker_alive() else 'normal',
-                    relief='flat', bd=0, padx=12, pady=6,
-                    bg=self.palette['border'], fg=self.palette['text'],
-                    disabledforeground=self.palette['muted'], font=('Segoe UI Semibold', 10))
-                save_button.pack(side='right', padx=(12, 0))
-                self._recording_action_buttons.append(save_button)
-                play_button = tk.Button(
-                    row,
-                    text='Play',
-                    command=lambda selected=item: self._on_recording_play(selected),
-                    state='normal',
-                    relief='flat',
-                    bd=0,
-                    padx=12,
-                    pady=6,
-                    bg=self.palette['accent'],
-                    fg='white',
-                    disabledforeground=self.palette['muted'],
-                    font=('Segoe UI Semibold', 10),
-                )
-                play_button.pack(side='right', padx=(12, 0))
-                self._recording_action_buttons.append(play_button)
-                download_panel = tk.Frame(card, bg=self.palette['panel'])
-                download_row = tk.Frame(download_panel, bg=self.palette['panel'])
-                download_row.pack(fill='x', pady=(0, 6))
-                download_text = tk.StringVar(value='')
-                download_label = tk.Label(
-                    download_row, textvariable=download_text, bg=self.palette['panel'],
-                    fg=self.palette['text'], anchor='w', justify='left', wraplength=600,
-                    font=('Segoe UI', 9))
-                download_label.pack(side='left', fill='x', expand=True)
-                download_row.bind('<Configure>', lambda event, label=download_label:
-                                  label.configure(wraplength=max(120, event.width - 100)))
-                download_cancel = tk.Button(
-                    download_row, text='Cancel', command=self._cancel_recording_save,
-                    relief='flat', bd=0, padx=12, pady=6,
-                    bg=self.palette['border'], fg=self.palette['text'])
-                download_bar = ttk.Progressbar(download_panel, maximum=100)
-                download_bar.pack(fill='x')
-                self._recording_download_views[_recording_key(item)] = {
-                    'panel': download_panel, 'text': download_text, 'label': download_label,
-                    'progress': download_bar, 'cancel': download_cancel,
-                }
-            self.recordings_canvas.configure(scrollregion=self.recordings_canvas.bbox('all'))
-            try:
-                self.recordings_canvas.yview_moveto(scroll_position)
-            except Exception:
-                pass
+            self.archive.show_progress(value, text, color, active, self._download_stop_event.is_set())
 
         def _handle_recordings_result(self, recordings: list[RecordingItem], meta: dict[str, Any]) -> None:
-            total_count = meta.get('total_count')
-            if total_count not in (None, ''):
-                self.recordings_count_var.set(f'Recordings: {total_count}')
-            else:
-                self.recordings_count_var.set(f'Recordings: {len(recordings)}')
-            ret = meta.get('response_ret')
-            if ret not in (None, ''):
-                self.recordings_status_var.set(f'OPFileQuery Ret={ret}')
-            else:
-                self.recordings_status_var.set('Camera recordings loaded')
-            self.recordings_refresh_button.configure(state='normal')
-            self._render_recordings(recordings)
+            self.archive.set_items(recordings, partial=bool(meta.get('partial_error')))
+            self._update_controls()
 
         def _handle_recordings_error(self, message: str) -> None:
-            self.recordings_count_var.set('Recordings: 0')
-            self.recordings_status_var.set(f'Failed to load recordings: {message}')
-            self.recordings_refresh_button.configure(state='normal')
-            self._render_recordings([], empty_text=f'Failed to load recordings: {message}')
+            self.archive.set_items([], empty=f'Failed to load recordings: {message}')
+            self._update_controls()
 
         def _build_messages_page(self, parent):
-            page = tk.Frame(parent, bg=self.palette['bg'])
-            shell = tk.Frame(page, bg=self.palette['panel'], highlightthickness=1, highlightbackground=self.palette['border'])
-            shell.pack(fill='both', expand=True)
-
-            top = tk.Frame(shell, bg=self.palette['panel'])
-            top.pack(fill='x', padx=18, pady=(18, 8))
-            tk.Label(top, text='Today', fg=self.palette['text'], bg=self.palette['panel'], font=('Segoe UI Semibold', 16)).pack(side='left')
-            self.messages_count_var = tk.StringVar(value='Messages: 0')
-            refresh = tk.Button(
-                top,
-                text='Refresh',
-                command=self._refresh_messages,
-                relief='flat',
-                bd=0,
-                padx=12,
-                pady=6,
-                bg=self.palette['accent'],
-                fg='white',
-                activebackground=self.palette['border'],
-                activeforeground=self.palette['text'],
-                font=('Segoe UI Semibold', 10),
-            )
-            refresh.pack(side='right')
-            self.messages_refresh_button = refresh
-            tk.Label(top, textvariable=self.messages_count_var, fg=self.palette['muted'], bg=self.palette['panel'], font=('Segoe UI', 10)).pack(side='right', padx=14)
-
-            self.messages_status_var = tk.StringVar(value='')
+            p, px = self.palette, self.ui.px
+            shell = tk.Frame(parent, bg=p['panel'])
+            top = tk.Frame(shell, bg=p['panel'])
+            top.pack(fill='x', padx=px(12), pady=(px(9), px(4)))
+            self.messages_count_var = tk.StringVar(value='…')
+            self.messages_refresh_button = self.ui.button(top, self._refresh_messages, icon='refresh', tip='Refresh events')
+            self.messages_refresh_button.pack(side='right')
+            tk.Label(top, text='Events', fg=p['text'], bg=p['panel'],
+                     font=('Segoe UI Semibold', 12)).pack(side='left')
+            tk.Label(top, textvariable=self.messages_count_var, fg=p['highlight'], bg=p['selected'],
+                     padx=px(7), pady=px(1), font=('Segoe UI Semibold', 9)).pack(side='left', padx=px(7))
             self.message_save_notice = tk.Label(
-                shell, textvariable=self._message_save_notice_var, bg=self.palette['panel'],
-                fg=self.palette['text'], anchor='w', justify='left', font=('Segoe UI', 9))
+                shell, textvariable=self._message_save_notice_var, bg=p['panel'],
+                fg=p['text'], anchor='w', justify='left', font=('Segoe UI', 9))
             self.message_save_notice.bind('<Configure>', lambda event:
                                           self.message_save_notice.configure(wraplength=max(120, event.width - 20)))
-
-            body_shell = tk.Frame(shell, bg=self.palette['surface'])
-            self.messages_body_shell = body_shell
-            body_shell.pack(fill='both', expand=True, padx=18, pady=(0, 18))
-            self.messages_canvas = tk.Canvas(body_shell, bg=self.palette['surface'], highlightthickness=0, bd=0)
-            self.messages_scrollbar = tk.Scrollbar(body_shell, orient='vertical', command=self.messages_canvas.yview)
-            self.messages_canvas.configure(yscrollcommand=self.messages_scrollbar.set)
-            self.messages_scrollbar.pack(side='right', fill='y')
-            self.messages_canvas.pack(side='left', fill='both', expand=True)
-            self.messages_body = tk.Frame(self.messages_canvas, bg=self.palette['surface'])
-            self._messages_body_window = self.messages_canvas.create_window((0, 0), window=self.messages_body, anchor='nw')
-            self.messages_body.bind(
-                '<Configure>',
-                lambda _event: self.messages_canvas.configure(scrollregion=self.messages_canvas.bbox('all')),
-            )
+            self.messages_body_shell = tk.Frame(shell, bg=p['panel'])
+            self.messages_body_shell.pack(fill='both', expand=True, padx=(px(9), 0), pady=(0, px(6)))
+            self.messages_canvas = tk.Canvas(self.messages_body_shell, bg=p['panel'], highlightthickness=0,
+                                             bd=0, yscrollincrement=px(24))
+            scrollbar = self.ui.scrollbar(self.messages_body_shell, self.messages_canvas.yview)
+            self.messages_canvas.configure(yscrollcommand=scrollbar.set)
+            scrollbar.pack(side='right', fill='y')
+            self.messages_canvas.pack(fill='both', expand=True, padx=(0, px(6)))
+            self.messages_body = tk.Frame(self.messages_canvas, bg=p['panel'])
+            window = self.messages_canvas.create_window((0, 0), window=self.messages_body, anchor='nw')
+            self.messages_body.bind('<Configure>', self._resize_message_list)
             self.messages_canvas.bind(
-                '<Configure>',
-                lambda event: self.messages_canvas.itemconfigure(self._messages_body_window, width=event.width),
-            )
-            self.messages_canvas.bind('<Enter>', lambda _event: self.bind_all('<MouseWheel>', self._on_messages_mousewheel))
-            self.messages_canvas.bind('<Leave>', lambda _event: self.unbind_all('<MouseWheel>'))
+                '<Configure>', lambda event: self.messages_canvas.itemconfigure(window, width=event.width))
+            self.bind('<MouseWheel>', self._on_messages_mousewheel, add='+')
             self._render_messages([])
-            return page
+            return shell
+
+        def _resize_message_list(self, event) -> None:
+            self.messages_canvas.configure(scrollregion=self.messages_canvas.bbox('all'))
+            if event.width == self._message_list_width:
+                return
+            self._message_list_width = event.width
+            if self._message_resize_id is not None:
+                self.after_cancel(self._message_resize_id)
+            self._message_resize_id = self.after(80, self._fit_message_images)
+
+        def _fit_message_images(self) -> None:
+            self._message_resize_id = None
+            for card in self._message_cards.values():
+                card.fit_images(self._message_list_width)
 
         def _messages_worker_alive(self) -> bool:
             return self._messages_worker is not None and self._messages_worker.is_alive()
 
         def _on_messages_mousewheel(self, event) -> None:
-            delta = int(-1 * (event.delta / 120)) if getattr(event, 'delta', 0) else 0
-            if delta == 0:
-                delta = -1 if getattr(event, 'delta', 0) > 0 else 1
-            self.messages_canvas.yview_scroll(delta, 'units')
+            if self._active_section != 'messages' or self._message_viewer is not None or self._fullscreen:
+                return
+            if str(event.widget).startswith(str(self.messages_body_shell) + '.'):
+                self.ui.hide_hint()
+                steps = max(1, abs(event.delta) // 120)
+                self.messages_canvas.yview_scroll((-3 if event.delta > 0 else 3) * steps, 'units')
 
         def _refresh_messages(self) -> None:
             if self._closing or self._messages_worker_alive():
                 return
             self._messages_loaded = True
-            self.messages_count_var.set('Messages: ...')
-            self.messages_refresh_button.configure(state='disabled')
-            self._render_messages([], empty_text='Loading messages...')
+            self.messages_count_var.set('…')
+            self._message_save_notice_var.set('')
+            self.message_save_notice.pack_forget()
+            self._render_messages([], empty_text='Loading events…')
             self._messages_generation += 1
             generation = self._messages_generation
 
@@ -1012,23 +816,19 @@ def _run_gui_session() -> int:
                 try:
                     messages, meta = fetch_monitor_messages(self.config_data, limit=0, timeout=12)
                     self._ui_queue.put(('messages', messages, {'meta': meta, 'thumbs': {}, 'generation': generation}))
-                    thumbs_batch: dict[int, list[Any]] = {}
                     for index, item in enumerate(messages):
                         if self._closing or generation != self._messages_generation:
                             return
-                        item_thumbs = self._load_message_thumbnails(item)
-                        if item_thumbs:
-                            thumbs_batch[index] = item_thumbs
-                        if len(thumbs_batch) >= 6:
-                            self._ui_queue.put(('messages_thumbs', None, {'thumbs': thumbs_batch, 'generation': generation}))
-                            thumbs_batch = {}
-                    if thumbs_batch:
-                        self._ui_queue.put(('messages_thumbs', None, {'thumbs': thumbs_batch, 'generation': generation}))
+                        if not (item.image_urls or item.image_url):
+                            continue
+                        thumbs = self._load_message_thumbnails(item)
+                        self._ui_queue.put(('messages_thumbs', None, {'thumbs': {index: thumbs}, 'generation': generation}))
                 except Exception as exc:  # noqa: BLE001
                     self._ui_queue.put(('messages_error', str(exc), {'generation': generation}))
 
             self._messages_worker = threading.Thread(target=_worker, daemon=True, name='xmplayer-messages-worker')
             self._messages_worker.start()
+            self._update_controls()
 
         def _load_message_thumbnails(self, item: MonitorMessage) -> list[Any]:
             urls = list(item.image_urls or ([item.image_url] if item.image_url else []))
@@ -1046,10 +846,9 @@ def _run_gui_session() -> int:
                         image = original.convert('RGB')
                     if self.config_data.display_mode == 'stacked_split' or image.height > image.width:
                         image = _stacked_split_view(image, self.Image)
-                    full_image = image.copy()
                     thumb_image = image.copy()
-                    thumb_image.thumbnail((230, 124))
-                    row_thumbs.append({'thumb': thumb_image.copy(), 'full': full_image,
+                    thumb_image.thumbnail((self.ui.px(330), self.ui.px(180)), self.Image.Resampling.LANCZOS)
+                    row_thumbs.append({'thumb': thumb_image, 'full': image,
                                        'data': data, 'format': original_format})
                 except Exception:
                     continue
@@ -1060,7 +859,7 @@ def _run_gui_session() -> int:
             messages: list[MonitorMessage],
             thumbs: dict[int, list[Any]] | None = None,
             *,
-            empty_text: str = 'No messages yet',
+            empty_text: str = 'No events yet',
         ) -> None:
             thumbs = thumbs or {}
             scroll_position = 0.0
@@ -1068,44 +867,29 @@ def _run_gui_session() -> int:
                 scroll_position = float(self.messages_canvas.yview()[0])
             except Exception:
                 scroll_position = 0.0
-            self._message_thumb_images.clear()
             self._message_thumb_refs.clear()
-            self._message_thumb_hosts.clear()
+            self._message_cards.clear()
+            self.ui.hide_hint()
             self._close_message_image()
             self._message_full_images.clear()
             self._message_image_data.clear()
             self._message_timestamps = {index: item.timestamp for index, item in enumerate(messages)}
             for child in self.messages_body.winfo_children():
                 child.destroy()
+            p, px = self.palette, self.ui.px
             if not messages:
-                empty = tk.Frame(self.messages_body, bg=self.palette['surface'])
-                empty.pack(fill='both', expand=True)
-                tk.Label(
-                    empty,
-                    text=empty_text,
-                    fg=self.palette['muted'],
-                    bg=self.palette['surface'],
-                    font=('Segoe UI Semibold', 14),
-                ).pack(anchor='center', expand=True)
-                self.messages_canvas.configure(scrollregion=self.messages_canvas.bbox('all'))
-                return
+                empty = tk.Label(self.messages_body, text=empty_text, fg=p['muted'], bg=p['panel'],
+                                 font=('Segoe UI', 10), wraplength=px(217))
+                empty.pack(pady=px(24))
+            previous_day = ''
             for index, item in enumerate(messages):
-                card = tk.Frame(self.messages_body, bg=self.palette['panel'], highlightthickness=1, highlightbackground=self.palette['border'])
-                card.pack(fill='x', padx=18, pady=(18, 0))
-                row = tk.Frame(card, bg=self.palette['panel'])
-                row.pack(fill='x', padx=14, pady=10)
-                icon = tk.Label(row, text='!', fg='white', bg=self.palette['accent'], font=('Segoe UI Semibold', 13), width=2)
-                icon.pack(side='left', padx=(0, 12))
-                text_box = tk.Frame(row, bg=self.palette['panel'])
-                text_box.pack(side='left', fill='x', expand=True)
-                tk.Label(text_box, text=item.title, fg=self.palette['text'], bg=self.palette['panel'], font=('Segoe UI Semibold', 12)).pack(anchor='w')
-                time_text = item.timestamp or 'Time unavailable'
-                tk.Label(text_box, text=time_text, fg=self.palette['muted'], bg=self.palette['panel'], font=('Segoe UI', 10)).pack(anchor='w', pady=(2, 0))
-                if item.detail:
-                    tk.Label(text_box, text=item.detail[:120], fg=self.palette['muted'], bg=self.palette['panel'], font=('Segoe UI', 9)).pack(anchor='w', pady=(2, 0))
-                thumb_host = tk.Frame(row, bg=self.palette['panel'], bd=0, highlightthickness=0)
-                thumb_host.pack(side='right')
-                self._message_thumb_hosts[index] = thumb_host
+                day, clock = event_time(item.timestamp)
+                if day and day != previous_day:
+                    day_heading(self.messages_body, self.ui, day)
+                previous_day = day
+                card = EventCard(self.messages_body, self.ui, item, clock)
+                card.pack(fill='x', pady=(0, px(8)))
+                self._message_cards[index] = card
             if thumbs:
                 self._apply_message_thumbnails(thumbs)
             self.messages_canvas.configure(scrollregion=self.messages_canvas.bbox('all'))
@@ -1116,15 +900,13 @@ def _run_gui_session() -> int:
 
         def _apply_message_thumbnails(self, thumbs: dict[int, list[Any]]) -> None:
             for index, item_thumbs in thumbs.items():
-                host = self._message_thumb_hosts.get(index)
-                if host is None:
+                card = self._message_cards.get(index)
+                if card is None:
                     continue
-                for child in host.winfo_children():
-                    child.destroy()
                 for key in [key for key in self._message_full_images if key[0] == index]:
                     self._message_full_images.pop(key, None)
                     self._message_image_data.pop(key, None)
-                refs: list[Any] = []
+                previews = []
                 for thumb_index, item in enumerate(item_thumbs or []):
                     if isinstance(item, dict):
                         thumb = item.get('thumb')
@@ -1138,37 +920,10 @@ def _run_gui_session() -> int:
                     original_data = item.get('data') if isinstance(item, dict) else None
                     if original_data:
                         self._message_image_data[(index, thumb_index)] = (original_data, item.get('format') or 'PNG')
-                    photo = self.ImageTk.PhotoImage(thumb)
-                    refs.append(photo)
-                    image_row = tk.Frame(host, bg=self.palette['panel'])
-                    image_row.pack(side='left', padx=(6 if thumb_index else 0, 0))
-                    if original_data:
-                        tk.Button(
-                            image_row, image=self._message_save_icon, text='Save image', compound='none',
-                            command=lambda key=(index, thumb_index): self._save_message_image(key),
-                            relief='flat', bd=0, bg=self.palette['panel'],
-                            activebackground=self.palette['border'], cursor='hand2',
-                            highlightthickness=1, highlightbackground=self.palette['panel'],
-                            highlightcolor=self.palette['accent'], padx=6, pady=6,
-                        ).pack(side='left', padx=(0, 8))
-                    label = tk.Label(
-                        image_row,
-                        image=photo,
-                        bg=self.palette['panel'],
-                        bd=0,
-                        highlightthickness=0,
-                        padx=0,
-                        pady=0,
-                        cursor='hand2',
-                    )
-                    label.pack(side='left')
-                    label.bind('<Button-1>', lambda _event, row=index, pos=thumb_index: self._show_message_image(row, pos))
-                    label.bind('<ButtonRelease-1>', lambda _event, row=index, pos=thumb_index: self._show_message_image(row, pos))
-                if refs:
-                    self._message_thumb_refs[index] = refs
-                else:
-                    self._message_thumb_refs.pop(index, None)
-            self.messages_canvas.configure(scrollregion=self.messages_canvas.bbox('all'))
+                    previews.append((thumb_index, thumb, bool(original_data)))
+                card.set_images(previews, show=lambda pos, row=index: self._show_message_image(row, pos),
+                                save=lambda pos, row=index: self._save_message_image((row, pos)))
+                self._message_thumb_refs[index] = card.photos
 
         def _set_message_save_notice(self, text: str, color: str) -> None:
             self._message_save_notice_var.set(text)
@@ -1182,13 +937,13 @@ def _run_gui_session() -> int:
             key = key if key is not None else self._message_viewer_key
             source = self._message_image_data.get(key)
             if source is None:
-                self._set_message_save_notice('Image unavailable. Reload messages and open the image again.', self.palette['danger'])
+                self._set_message_save_notice('Image unavailable. Refresh events and open the image again.', self.palette['danger'])
                 return
             data, image_format = source
             extension = {'JPEG': '.jpg', 'PNG': '.png', 'WEBP': '.webp', 'GIF': '.gif', 'BMP': '.bmp'}.get(image_format.upper(), '.png')
             stamp = self._message_timestamps.get(key[0], '')
             selected = filedialog.asksaveasfilename(
-                parent=self, title='Save message image', initialdir=str(self._save_directory),
+                parent=self, title='Save event image', initialdir=str(self._save_directory),
                 initialfile=f'message_{file_stem(stamp)}_{key[1] + 1}{extension}',
                 defaultextension=extension,
                 filetypes=[('Original image', '*' + extension), ('PNG image', '*.png'), ('JPEG image', '*.jpg')])
@@ -1201,7 +956,7 @@ def _run_gui_session() -> int:
                 self._set_message_save_notice(f'Could not save image: {exc}', self.palette['danger'])
                 return
             self._save_directory = destination.parent
-            self._set_message_save_notice(f'Saved: {destination}', self.palette['accent'])
+            self._set_message_save_notice(f'Saved: {destination}', self.palette['highlight'])
 
         def _message_image_keys(self) -> list[tuple[int, int]]:
             return sorted(self._message_full_images)
@@ -1384,72 +1139,73 @@ def _run_gui_session() -> int:
         def _handle_messages_result(self, messages: list[MonitorMessage], meta: dict[str, Any], thumbs: dict[int, Any] | None = None) -> None:
             warning = str(meta.get('warning') or '')
             total_count = meta.get('total_count')
-            if total_count not in (None, ''):
-                self.messages_count_var.set(f'Messages: {total_count}')
-            else:
-                self.messages_count_var.set(f'Messages: {len(messages)}')
-            if warning and not messages:
-                self.messages_status_var.set(warning)
-            elif warning:
-                self.messages_status_var.set(warning)
-            else:
-                self.messages_status_var.set('Camera messages loaded')
-            self.messages_refresh_button.configure(state='normal')
-            self._render_messages(messages, thumbs)
+            self.messages_count_var.set(str(total_count if total_count not in (None, '') else len(messages)))
+            self._render_messages(messages, thumbs, empty_text=warning or 'No events yet')
 
         def _handle_messages_error(self, message: str) -> None:
-            self.messages_count_var.set('Messages: 0')
-            self.messages_status_var.set(f'Failed to load messages: {message}')
-            self.messages_refresh_button.configure(state='normal')
-            self._render_messages([], empty_text=f'Failed to load messages: {message}')
-
-        def _recording_summary_text(self, recording: RecordingItem | None = None) -> str:
-            item = recording or self._current_recording
-            if item is None:
-                return 'Camera live stream'
-            period = item.start_time
-            if item.end_time:
-                period = f'{item.start_time}  ->  {item.end_time}'
-            parts = [period]
-            if item.duration_seconds:
-                parts.append(f'duration {self._format_recording_duration(item.duration_seconds)}')
-            if item.title:
-                parts.append(item.title)
-            return '   |   '.join(parts)
+            self.messages_count_var.set('0')
+            self._render_messages([], empty_text=f'Failed to load events: {message}')
 
         def _update_mode_chrome(self) -> None:
-            if not hasattr(self, 'mode_var'):
-                return
-            playback = self._current_recording is not None
-            accent = self.palette['warn'] if playback else self.palette['accent']
-            mode_text = 'RECORDING' if playback else 'LIVE'
-            detail_text = self._recording_summary_text() if playback else 'Camera live stream'
-            self.mode_var.set(mode_text)
-            self.mode_detail_var.set(detail_text)
-            self.mode_badge.configure(bg=accent)
-            self.mode_detail_label.configure(fg=self.palette['text'] if playback else self.palette['muted'])
-            self.video_mode_var.set('PLAYBACK' if playback else 'LIVE')
-            self.video_mode_badge.configure(bg=accent)
-            self.video_frame.configure(highlightbackground=accent if playback else self.palette['border'])
-            if playback and not self._fullscreen:
-                self.playback_banner_var.set(f'Recording playback: {detail_text}')
-                self.playback_banner.configure(bg='#21190c', highlightbackground=accent)
-                self.playback_banner_label.configure(bg='#21190c')
-                if not self._playback_banner_packed:
-                    self.playback_banner.pack(fill='x', pady=(0, 10), before=self.video_frame)
-                    self._playback_banner_packed = True
-            elif self._playback_banner_packed:
-                self.playback_banner.pack_forget()
-                self._playback_banner_packed = False
-            self.video_mode_badge.lift()
-            if playback:
-                self.status_label.pack_forget()
-                self.detail_label.pack_forget()
+            recording, p = self._current_recording, self.palette
+            self.archive.set_active(recording)
+            if recording is not None:
+                self.quality_switch.pack_forget()
+                self.clip_info.pack(side='left', fill='x', expand=True)
+                self._update_clip_time(force=True)
             else:
-                if not self.status_label.winfo_manager():
-                    self.status_label.pack(anchor='w', pady=(6, 0))
-                if not self.detail_label.winfo_manager():
-                    self.detail_label.pack(anchor='w')
+                self.clip_info.pack_forget()
+                self.quality_switch.pack(side='left')
+            if self._fullscreen or self._status != 'Live':
+                self.video_mode_badge.place_forget()
+            else:
+                text = f'●  RECORDING    {recording.start_time}' if recording else '●  LIVE'
+                self.video_mode_var.set(text)
+                self.video_mode_badge.configure(fg=p['warn' if recording else 'highlight'])
+                self.video_mode_badge.place(x=self.ui.px(14), y=self.ui.px(14), anchor='nw')
+                self.video_mode_badge.lift()
+            self._update_overlay()
+
+        def _update_clip_time(self, *, force=False) -> None:
+            recording = self._current_recording
+            if recording is None:
+                return
+            started = self._recording_playback_started_at
+            elapsed = max(0, int(time.monotonic() - started)) if started else 0
+            if not force and elapsed == self._last_elapsed:
+                return
+            self._last_elapsed = elapsed
+            total = recording.duration_seconds
+            if total > 0:
+                elapsed = min(elapsed, total)
+                self.clip_time.configure(text=f'{duration_text(elapsed)} / {duration_text(total)}')
+                self.clip_fill.place(x=0, y=0, relheight=1, relwidth=elapsed/total)
+            else:
+                self.clip_time.configure(text=duration_text(elapsed))
+                self.clip_fill.place_forget()
+
+        def _update_overlay(self) -> None:
+            if self._status in {'Live', 'Connecting', 'Retrying', 'Buffering'}:
+                self.overlay.place_forget()
+                return
+            p = self.palette
+            archive_idle = self._active_section == 'recordings' and not self._fullscreen
+            if self._status == 'Idle':
+                text = 'Select a recording' if archive_idle else 'Start live view'
+                icon = 'recordings' if archive_idle else 'play'
+                tone = 'muted' if archive_idle else 'highlight'
+                if self._download_worker_alive():
+                    text, icon, tone = 'Saving recording…', 'download', 'muted'
+                self.overlay.configure(image=self.ui.icon(icon, tone, 42), fg=p[tone],
+                                       cursor='hand2' if tone == 'highlight' else '')
+            else:
+                text = f'{self._status}\n{self._detail}' if self._detail else self._status
+                self.overlay.configure(image='', fg=p['danger' if self._status == 'Error' else 'text'],
+                                       cursor='' if archive_idle and not self._current_recording else 'hand2')
+            self.overlay_var.set(text)
+            self.overlay.place(relx=0.5, rely=0.5, anchor='center')
+            self.overlay.lift()
+
 
         def _parse_startup_progress(self, detail: str) -> tuple[float | None, str]:
             text = str(detail or '')
@@ -1575,27 +1331,25 @@ def _run_gui_session() -> int:
             _parsed_progress, display_detail = self._parse_startup_progress(raw_detail)
             self._status = state
             self._detail = display_detail
-            self.status_var.set(state)
             self.detail_var.set(display_detail)
-            color = self.palette['accent']
+            status = state
+            if state == 'Live':
+                status = 'Playing' if self._current_recording else 'Connected'
+            if state == 'Idle' and self._download_worker_alive():
+                status = 'Saving'
+            color = 'muted' if state == 'Idle' else 'highlight'
             if state in {'Retrying', 'No video'}:
-                color = self.palette['warn']
+                color = 'warn'
             elif state == 'Error':
-                color = self.palette['danger']
-            elif state == 'Live' and self._current_recording is not None:
-                color = self.palette['warn']
-            self.status_label.configure(fg=color)
-            if state == 'Live' or state in {'Connecting', 'Retrying', 'Buffering'}:
-                self.overlay.place_forget()
-            else:
-                overlay_text = state if not display_detail else f'{state}\n{display_detail}'
-                self.overlay_var.set(overlay_text)
-                self.overlay.configure(bg=self.overlay_bg)
-                self.overlay.place(relx=0.5, rely=0.5, anchor='center')
+                color = 'danger'
+            self.status_var.set(f'●  {status}')
+            self.status_label.configure(fg=self.palette[color])
+            if state != 'Live' and not self._rendered_frame_count:
+                self.video_label.configure(image='')
             self._update_mode_chrome()
             self._update_startup_progress(state, raw_detail)
-            self._update_quality_badge()
             self._update_controls()
+
 
         def _handle_service_status(self, state: str, detail: str) -> None:
             if state == 'Buffering' and self._rendered_frame_count > 0:
@@ -1606,8 +1360,7 @@ def _run_gui_session() -> int:
                 return
             if state in {'Connecting', 'Retrying'}:
                 if (
-                    self._payload_activity_seen
-                    or self._video_material_seen
+                    self._playback.media_seen
                     or self._pending_frames
                     or self._rendered_frame_count > 0
                     or self._status in {'Buffering', 'Live'}
@@ -1621,17 +1374,12 @@ def _run_gui_session() -> int:
                     return
             self._set_state(state, detail)
 
-        def _update_quality_badge(self) -> None:
-            if self._current_recording is not None:
-                self.quality_var.set('REC HD')
-                self.quality_badge.configure(bg=self.palette['warn'])
-            else:
-                self.quality_var.set(self._current_quality.upper())
-                self.quality_badge.configure(bg=self.palette['badge_hd'] if self._current_quality == 'hd' else self.palette['badge_sd'])
-            self._update_controls()
-
         def _worker_alive(self) -> bool:
             return self._worker is not None and self._worker.is_alive()
+
+        def _playback_workers(self) -> list[threading.Thread]:
+            # Saving, changing accounts and shutdown still need exclusive access.
+            return [w for w in (self._worker, *self._cancelled_workers) if w is not None and w.is_alive()]
 
         def _cancel_restart_timer(self) -> None:
             if self._restart_after_id is None:
@@ -1653,65 +1401,58 @@ def _run_gui_session() -> int:
             self._ui_queue.put(('status', state, {'detail': detail, 'generation': generation}))
 
         def _update_controls(self) -> None:
-            if not self._button_widgets:
-                return
+            if self._cancelled_workers:
+                self._cancelled_workers = {w for w in self._cancelled_workers if w.is_alive()}
             worker_alive = self._worker_alive()
             downloading = self._download_worker_alive()
+            loading = self._recordings_worker_alive()
+            loading_events = self._messages_worker_alive()
+            self.archive.set_busy(loading, downloading)
             restart_waiting = self._restart_pending or self._restart_after_id is not None
             if self._stop_pending and not worker_alive:
                 self._stop_pending = False
             stopping = self._stop_pending and worker_alive
-
-            def _state(enabled: bool) -> str:
-                return 'normal' if enabled and not self._closing else 'disabled'
-
-            play_enabled = not worker_alive and not restart_waiting and not stopping and not downloading
-            stop_enabled = (worker_alive or restart_waiting) and not stopping
-            reconnect_enabled = not stopping and not restart_waiting and not downloading
-            quality_enabled = not stopping and not restart_waiting and not downloading
-            screenshot_enabled = self._last_pil_image is not None
-            ptz_enabled = worker_alive and self._current_recording is None and not stopping and not restart_waiting
-
-            mapping = {
-                'Play': play_enabled,
-                'Stop': stop_enabled,
-                'Reconnect': reconnect_enabled,
-                'SD': quality_enabled,
-                'HD': quality_enabled,
+            recording = self._current_recording is not None
+            screenshot = self._last_pil_image is not None and self._rendered_frame_count > 0
+            # This runs each queue tick. Only touch Tk when a control changes.
+            state = (worker_alive, downloading, loading_events, restart_waiting, stopping, recording, screenshot,
+                     self._current_quality, self._video_layout, self._fullscreen, self._closing)
+            if state == self._control_state:
+                return
+            self._control_state = state
+            self.ui.set_enabled(self.messages_refresh_button, not loading_events and not self._closing)
+            available = not (stopping or restart_waiting or downloading)
+            enabled = {
+                'Play': not worker_alive and available,
+                'Stop': (worker_alive or restart_waiting) and not stopping,
+                'Reconnect': available,
+                'SD': available and not recording,
+                'HD': available and not recording,
                 'Layout': True,
                 'Fullscreen': True,
-                'Screenshot': screenshot_enabled,
-                'PTZ': ptz_enabled,
-                'Connection': not self._connection_busy() and not restart_waiting,
+                'Screenshot': screenshot,
+                'PTZ': worker_alive and not recording and available,
             }
-            for name, enabled in mapping.items():
-                button = self._button_widgets.get(name)
-                if button is not None:
-                    button.configure(state=_state(enabled))
-            play_button = self._button_widgets.get('Play')
-            if play_button is not None:
-                play_button.configure(text='Live' if self._current_recording is not None else 'Play')
-            layout_button = self._button_widgets.get('Layout')
-            if layout_button is not None:
-                layout_button.configure(
-                    text='Horizontal' if self._video_layout == 'horizontal' else 'Vertical',
-                    bg=self.palette['accent'] if self._video_layout == 'horizontal' else self.palette['panel'],
-                    fg='white' if self._video_layout == 'horizontal' else self.palette['text'],
-                )
-            for name, quality in (('SD', 'sd'), ('HD', 'hd')):
-                button = self._button_widgets.get(name)
-                if button is None:
-                    continue
-                selected = self._current_quality == quality
-                button.configure(
-                    bg=self.palette['badge_hd'] if selected and quality == 'hd' else self.palette['badge_sd'] if selected else self.palette['panel'],
-                    fg='white' if selected else self.palette['text'],
-                )
-            if not ptz_enabled:
+            buttons = self._button_widgets
+            for key, active in enabled.items():
+                self.ui.set_enabled(buttons[key], active and not self._closing)
+            for name in ('SD', 'HD'):
+                self.ui.select(buttons[name], self._current_quality == name.lower())
+            buttons['Layout'].configure(image=self.ui.button_icon(self._video_layout, size=19))
+            buttons['Fullscreen'].configure(image=self.ui.button_icon('restore' if self._fullscreen else 'fullscreen', size=19))
+            if worker_alive or restart_waiting:
+                buttons['Play'].pack_forget()
+                buttons['Stop'].pack(side='left', before=buttons['Reconnect'], padx=self.ui.px(1))
+            else:
+                buttons['Stop'].pack_forget()
+                buttons['Play'].pack(side='left', before=buttons['Reconnect'], padx=self.ui.px(1))
+            if not enabled['PTZ']:
                 self._hide_ptz_panel()
-            for button in self._recording_action_buttons:
-                button.configure(state=_state(not downloading))
-            self.recordings_refresh_button.configure(state=_state(not downloading and not self._recordings_worker_alive()))
+            if recording:
+                buttons['PTZ'].pack_forget()
+            elif not buttons['PTZ'].winfo_manager():
+                buttons['PTZ'].pack(side='right', after=buttons['Layout'], padx=self.ui.px(1))
+
 
         def _on_play(self) -> None:
             if self._worker_alive() or self._restart_pending or self._restart_after_id is not None:
@@ -1722,8 +1463,9 @@ def _run_gui_session() -> int:
         def _on_recording_play(self, recording: RecordingItem) -> None:
             if self._closing:
                 return
+            if self._download_worker_alive():
+                return
             self._current_recording = recording
-            self._show_section('live')
             self._start_session(reconnect=self._worker_alive(), recording=recording)
 
         def _on_stop(self) -> None:
@@ -1743,7 +1485,7 @@ def _run_gui_session() -> int:
             if self._current_quality == 'sd':
                 return
             self._current_quality = 'sd'
-            self._update_quality_badge()
+            self._update_controls()
             if self._worker_alive():
                 self._start_session(reconnect=True, recording=self._current_recording)
 
@@ -1751,13 +1493,13 @@ def _run_gui_session() -> int:
             if self._current_quality == 'hd':
                 return
             self._current_quality = 'hd'
-            self._update_quality_badge()
+            self._update_controls()
             if self._worker_alive():
                 self._start_session(reconnect=True, recording=self._current_recording)
 
         def _toggle_video_layout(self) -> None:
             self._video_layout = 'vertical' if self._video_layout == 'horizontal' else 'horizontal'
-            if self._last_source_image is not None:
+            if self._last_source_image is not None and self._rendered_frame_count:
                 self._show_display_image(self._prepare_display_image(self._last_source_image))
             self._update_controls()
 
@@ -1767,16 +1509,11 @@ def _run_gui_session() -> int:
             if not self._fullscreen:
                 self._windowed_state = self.state()
                 self._windowed_geometry = self.geometry()
-                self._show_section('live')
                 self._fullscreen = True
+                self._sync_sidebar()
                 self.header.pack_forget()
-                self.tabbar.pack_forget()
-                self.section_host.pack_configure(padx=0, pady=0)
+                self.section_host.pack_configure(pady=0)
                 self.toolbar.pack_forget()
-                self.video_frame.pack_configure(pady=0)
-                self.video_frame.configure(highlightthickness=0)
-                self.video_mode_badge.place_forget()
-                self._update_mode_chrome()
                 self.attributes('-fullscreen', True)
                 self.focus_set()
                 self._fullscreen_after_id = self.after(100, self._sync_fullscreen_controls)
@@ -1786,19 +1523,24 @@ def _run_gui_session() -> int:
                     self.after_cancel(self._fullscreen_after_id)
                     self._fullscreen_after_id = None
                 self.toolbar.place_forget()
-                self.video_frame.pack_configure(pady=(0, 10))
-                self.video_frame.configure(highlightthickness=1)
-                self.toolbar.pack(fill='x')
-                self.section_host.pack_configure(padx=18, pady=(0, 18))
-                self.header.pack(fill='x', padx=18, pady=(18, 10), before=self.section_host)
-                self.tabbar.pack(fill='x', padx=18, pady=(0, 10), after=self.header)
-                self.video_mode_badge.place(relx=0.012, rely=0.018, anchor='nw')
-                self._update_mode_chrome()
+                self.toolbar.pack(side='bottom', fill='x', before=self.video_frame)
+                self.header.pack(fill='x', before=self.section_host)
+                self.section_host.pack_configure(pady=(1, 0))
                 self.attributes('-fullscreen', False)
                 self.state(self._windowed_state)
                 if self._windowed_state == 'normal' and self._windowed_geometry:
                     self.geometry(self._windowed_geometry)
+                # The sidebar can briefly receive the full screen height while
+                # Tk restores window geometry, moving the end of the list.
+                canvas = self.archive.canvas if self._active_section == 'recordings' else self.messages_canvas
+                position = canvas.yview()[0]
+                self._sync_sidebar()
+                self.update_idletasks()
+                canvas.yview_moveto(position)
+            self._update_mode_chrome()
+            self._update_controls()
             self._schedule_video_redraw()
+
 
         def _on_escape(self, _event=None) -> str:
             if self._message_viewer is not None:
@@ -1833,13 +1575,15 @@ def _run_gui_session() -> int:
         def _schedule_video_redraw(self, _event=None) -> None:
             if self._closing:
                 return
+            if _event:
+                self.overlay.configure(wraplength=min(self.ui.px(620), max(180, _event.width - self.ui.px(70))))
             if self._video_resize_after_id is not None:
                 self.after_cancel(self._video_resize_after_id)
             self._video_resize_after_id = self.after(60, self._redraw_video)
 
         def _redraw_video(self) -> None:
             self._video_resize_after_id = None
-            if not self._closing and self._last_pil_image is not None:
+            if not self._closing and self._last_pil_image is not None and self._rendered_frame_count:
                 self._show_display_image(self._last_pil_image, hide_overlay=False)
 
         def _save_screenshot(self) -> None:
@@ -1848,34 +1592,30 @@ def _run_gui_session() -> int:
                 return
             stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
             path = self.config_data.paths.screenshots_dir / f'screenshot_{self._current_quality}_{stamp}.png'
-            self._last_pil_image.save(path)
-            self._set_state(self._status if self._status == 'Live' else 'Idle', f'Screenshot saved: {path.name}')
+            try:
+                self._last_pil_image.save(path)
+                text, color = f'Screenshot saved: {path.name}', self.palette['highlight']
+            except OSError as exc:
+                text, color = f'Screenshot failed: {exc}', self.palette['danger']
+            if self._notice_after_id:
+                self.after_cancel(self._notice_after_id)
+            self.notice.configure(text=text, fg=color, wraplength=max(200, self.video_frame.winfo_width()-60))
+            self.notice.place(relx=0.5, rely=0.95, anchor='s')
+            self.notice.lift()
+            self._notice_after_id = self.after(3000, self.notice.place_forget)
+
 
         def _stop_current_session(self) -> None:
-            self._stop_event.set()
-            self._ptz_queue.clear()
+            self._playback.cancel()
+            # A cancelled startup may still be inside a blocking HTTP request.
+            # Its generation has already been invalidated by the caller.
+            if not self._rendered_frame_count and self._worker is not None:
+                self._cancelled_workers.add(self._worker)
+                self._worker = None
             self._hide_ptz_panel()
             self._pending_frames.clear()
-            self._payload_activity_seen = False
-            self._video_material_seen = False
             self._rendered_frame_count = 0
             self._recording_playback_started_at = 0.0
-            decoder = self._decoder
-            self._decoder = None
-            audio_player = self._audio_player
-            self._audio_player = None
-            if decoder is not None:
-                threading.Thread(
-                    target=decoder.stop,
-                    daemon=True,
-                    name='xmplayer-decoder-stop',
-                ).start()
-            if audio_player is not None:
-                threading.Thread(
-                    target=audio_player.stop,
-                    daemon=True,
-                    name='xmplayer-audio-stop',
-                ).start()
 
         def _start_session(self, *, reconnect: bool, recording: RecordingItem | None = None) -> None:
             if self._download_worker_alive():
@@ -1911,21 +1651,17 @@ def _run_gui_session() -> int:
             self._cancel_restart_timer()
             self._stop_pending = False
             self._session_generation += 1
-            self._ptz_queue.clear()
             self._hide_ptz_panel()
             generation = self._session_generation
-            stop_event = threading.Event()
-            self._stop_event = stop_event
+            self._playback = _PlaybackSession()
             self._capture_artifacts = None
             self._pending_frames.clear()
-            self._payload_activity_seen = False
-            self._video_material_seen = False
             self._rendered_frame_count = 0
             self._recording_playback_started_at = 0.0
             self._current_recording = recording
             self._set_state('Connecting', 'Preparing recording playback' if recording is not None else 'Preparing live chain')
             quality = self._current_quality
-            self._worker = threading.Thread(target=self._session_worker, args=(generation, quality, stop_event, recording), daemon=True)
+            self._worker = threading.Thread(target=self._session_worker, args=(generation, quality, self._playback, recording), daemon=True)
             self._worker.start()
             self._update_controls()
 
@@ -1946,52 +1682,53 @@ def _run_gui_session() -> int:
             self,
             generation: int,
             quality: str,
-            master_stop_event: threading.Event,
+            playback: _PlaybackSession,
             recording: RecordingItem | None = None,
         ) -> None:
-            decoder: FFmpegStreamDecoder | None = None
-            audio_player: G711AudioPlayer | None = None
+            master_stop_event = playback.cancelled
             try:
-                decoder = FFmpegStreamDecoder(self.config_data.ffmpeg_path)
-                self._decoder = decoder
-                audio_player = G711AudioPlayer()
-                if audio_player.start():
-                    self._audio_player = audio_player
-                else:
-                    audio_player = None
-                decoder.start(
-                    on_frame=lambda image: (
-                        None
-                        if master_stop_event.is_set() or self._closing or generation != self._session_generation
-                        else self._ui_queue.put(('frame', image, generation))
-                    ),
-                    output_fps=self.config_data.playback_fps if recording is not None else None,
-                    live=recording is None,
-                    fast_recording_start=self.config_data.fast_recording_start,
-                )
+                with playback.media_lock:
+                    if master_stop_event.is_set():
+                        return
+                    decoder = playback.decoder = FFmpegStreamDecoder(self.config_data.ffmpeg_path)
+                    audio_player = G711AudioPlayer()
+                    if audio_player.start():
+                        playback.audio = audio_player
+                    else:
+                        audio_player = None
+                    if master_stop_event.is_set():
+                        return
+                    decoder.start(
+                        on_frame=lambda image: (
+                            None
+                            if master_stop_event.is_set() or self._closing or generation != self._session_generation
+                            else self._ui_queue.put(('frame', image, generation))
+                        ),
+                        output_fps=self.config_data.playback_fps if recording is not None else None,
+                        live=recording is None,
+                        fast_recording_start=self.config_data.fast_recording_start,
+                    )
                 reconnect_index = 0
                 while not master_stop_event.is_set():
                     reconnect_index += 1
                     assembler = LiveXStreamHevcAssembler()
                     hevc_chunk_count = 0
                     last_media_activity_at = 0.0
-                    session_stop_event = threading.Event()
+                    session_stop_event = playback.attempt_stop = threading.Event()
+                    if master_stop_event.is_set():
+                        return
 
-                    def _idle_watchdog() -> None:
-                        while not session_stop_event.is_set():
-                            if master_stop_event.is_set():
-                                session_stop_event.set()
-                                return
-                            if last_media_activity_at > 0 and (hevc_chunk_count > 0 or self._payload_activity_seen):
+                    def _idle_watchdog(stop=session_stop_event) -> None:
+                        while not stop.wait(0.25):
+                            if last_media_activity_at > 0:
                                 idle_limit = self._session_idle_reconnect_seconds
                                 if recording is not None:
                                     idle_limit = max(30.0, idle_limit * 8.0)
                                 if self._rendered_frame_count <= 0:
                                     idle_limit = max(idle_limit * 4.0, 8.0)
                                 if (time.time() - last_media_activity_at) >= idle_limit:
-                                    session_stop_event.set()
+                                    stop.set()
                                     return
-                            time.sleep(0.25)
 
                     watchdog_thread = threading.Thread(
                         target=_idle_watchdog,
@@ -2000,9 +1737,9 @@ def _run_gui_session() -> int:
                     )
                     watchdog_thread.start()
 
-                    def _on_data_frame_payload(payload: bytes, vekey1: str) -> bool:
+                    def _on_data_frame_payload(payload: bytes, vekey1: str, stop=session_stop_event) -> bool:
                         nonlocal hevc_chunk_count, last_media_activity_at
-                        if master_stop_event.is_set() or session_stop_event.is_set() or generation != self._session_generation:
+                        if master_stop_event.is_set() or stop.is_set() or generation != self._session_generation:
                             return False
                         if vekey1:
                             assembler.set_random_str(vekey1)
@@ -2011,18 +1748,17 @@ def _run_gui_session() -> int:
                             audio_player.write_g711(audio_bytes)
                         saw_media_activity = bool(hevc_bytes)
                         if saw_media_activity:
-                            self._payload_activity_seen = True
+                            playback.media_seen = True
                             last_media_activity_at = time.time()
                             if self._rendered_frame_count <= 0:
                                 self._queue_status(generation, 'Buffering', 'Receiving video')
                             if decoder.write(hevc_bytes):
                                 last_media_activity_at = time.time()
-                                self._video_material_seen = True
                                 hevc_chunk_count += 1
                                 if self._rendered_frame_count <= 0:
                                     self._queue_status(generation, 'Buffering', 'Decoding video')
                                 return True
-                            session_stop_event.set()
+                            stop.set()
                             return False
                         return False
 
@@ -2035,7 +1771,7 @@ def _run_gui_session() -> int:
                                 stop_event=session_stop_event,
                                 status_callback=lambda state, detail: self._queue_status(generation, state, detail),
                                 data_frame_callback=_on_data_frame_payload,
-                                ptz_queue=self._ptz_queue,
+                                ptz_queue=playback.ptz,
                             )
                         else:
                             capture = run_recording_playback_stream(
@@ -2048,12 +1784,13 @@ def _run_gui_session() -> int:
                     except MonitorCancelled:
                         if master_stop_event.is_set():
                             raise
+                    finally:
+                        session_stop_event.set()
                     if capture is not None:
                         if generation == self._session_generation:
                             self._ui_queue.put(('capture', capture, generation))
                     if master_stop_event.is_set():
                         return
-                    session_stop_event.set()
                     if hevc_chunk_count > 0:
                         if recording is not None:
                             self._queue_status(generation, 'Idle', 'Recording playback finished')
@@ -2088,14 +1825,7 @@ def _run_gui_session() -> int:
                 detail = f'{exc}\n\n{traceback.format_exc(limit=4)}'
                 self._queue_status(generation, 'Error', detail)
             finally:
-                if audio_player is not None:
-                    audio_player.stop()
-                if self._audio_player is audio_player:
-                    self._audio_player = None
-                if decoder is not None:
-                    decoder.stop()
-                if self._decoder is decoder:
-                    self._decoder = None
+                playback.release_media()
 
         def _prepare_display_image(self, pil_image):
             if self._video_layout == 'horizontal':
@@ -2104,9 +1834,8 @@ def _run_gui_session() -> int:
 
         def _show_display_image(self, display_source, *, hide_overlay: bool = True) -> None:
             self._last_pil_image = display_source
-            padding = 0 if self._fullscreen else 8
-            box_w = max(self.video_frame.winfo_width() - padding, 1)
-            box_h = max(self.video_frame.winfo_height() - padding, 1)
+            box_w = max(self.video_frame.winfo_width(), 1)
+            box_h = max(self.video_frame.winfo_height(), 1)
             width, height = _fit_size(display_source.width, display_source.height, box_w, box_h)
             display_image = display_source.resize((width, height)) if (width, height) != (display_source.width, display_source.height) else display_source
             self._last_tk_image = self.ImageTk.PhotoImage(display_image)
@@ -2153,6 +1882,7 @@ def _run_gui_session() -> int:
                     if self._status != 'Live':
                         self._set_state('Live', 'Streaming')
                     self._render_frame(frame)
+                    self._update_clip_time()
                     if self._recording_duration_elapsed():
                         self._finish_recording_playback()
                         return
@@ -2230,6 +1960,8 @@ def _run_gui_session() -> int:
                         if extra != self._download_recording_key or not self._download_stop_event.is_set():
                             self._set_recording_save_progress(*payload, key=extra)
                     elif kind in {'download_done', 'download_cancelled', 'download_error'}:
+                        if not self._worker_alive() and self._status == 'Idle':
+                            self._set_state('Idle', 'Ready to start')
                         if kind == 'download_done':
                             if payload.warning:
                                 self._set_recording_save_progress(
@@ -2263,9 +1995,9 @@ def _run_gui_session() -> int:
             self._recordings_generation += 1
             self._messages_generation += 1
             self._stop_current_session()
-            worker = self._worker
-            if worker is not None and worker.is_alive():
-                worker.join(timeout=1.0)
+            deadline = time.monotonic() + 1.0
+            for worker in self._playback_workers():
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
             for after_id in (
                 self._poll_after_id,
                 self._playback_after_id,
@@ -2273,6 +2005,8 @@ def _run_gui_session() -> int:
                 self._startup_progress_after_id,
                 self._fullscreen_after_id,
                 self._video_resize_after_id,
+                self._message_resize_id,
+                self._notice_after_id,
             ):
                 if after_id:
                     try:
@@ -2292,9 +2026,7 @@ def _run_gui_session() -> int:
             except Exception:
                 pass
 
-    app = MonitorApp()
-    app.mainloop()
-    return 2 if app._restart_app else 0
+    return MonitorApp()
 
 
 def main() -> int:

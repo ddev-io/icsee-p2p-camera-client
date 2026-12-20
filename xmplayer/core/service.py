@@ -566,7 +566,9 @@ def _load_or_refresh_rps_tokens(
     status_callback: StatusCallback | None,
     progress_callback: Callable[[str], None] | None = None,
     force_refresh: bool = False,
+    stop_event: threading.Event | None = None,
 ) -> tuple[str, dict[str, Any], str, dict[str, Any]]:
+    _raise_if_cancelled(stop_event)
     if getattr(config, 'connection_mode', 'account') == 'cloud_id':
         from .cloud_id import CloudIdClient, CloudIdError
         _emit_progress(progress_callback, 'Cloud ID service codes request')
@@ -574,6 +576,7 @@ def _load_or_refresh_rps_tokens(
         client = CloudIdClient(timeout=min(refresh_timeout, 10), ssl_verify=False)
         try:
             codes = client.auth_codes(serial_number)
+            _raise_if_cancelled(stop_event)
             status = client.discover_status(codes)
         except CloudIdError as exc:
             raise MonitorCaptureError(str(exc)) from None
@@ -610,6 +613,7 @@ def _load_or_refresh_rps_tokens(
         ssl_verify=False,
         explicit_ams_base=getattr(config, 'ams_base', ''),
     )
+    _raise_if_cancelled(stop_event)
     if not authcode:
         raise MonitorCaptureError('failed to refresh authcode')
     _emit_progress(progress_callback, 'Cloud authcode response')
@@ -627,6 +631,7 @@ def _load_or_refresh_rps_tokens(
         ssl_verify=False,
         explicit_ams_base=getattr(config, 'ams_base', ''),
     )
+    _raise_if_cancelled(stop_event)
     if not admin_token:
         raise MonitorCaptureError('failed to refresh AdminToken')
     _emit_progress(progress_callback, 'Cloud AdminToken response')
@@ -2001,8 +2006,10 @@ def run_recording_playback_stream(
         runtime_mode=runtime_mode,
         status_callback=status_callback,
         progress_callback=progress.emit,
+        stop_event=stop_event,
     )
 
+    _raise_if_cancelled(stop_event)
     chain = _make_rps_chain(config, authcode_refresh)
     encrypted_login_followup = _build_login_followup(serial_number, admin_token, controller_profile, config=config)
     base_client_token = _agent_client_token(config)
@@ -2129,6 +2136,7 @@ def run_recording_playback_stream(
             plain_handoff_extend_on_activity=True,
             progress_callback=progress.emit,
         )
+        _raise_if_cancelled(stop_event)
         _check_device_login(config, result)
         progress.emit(f'Recording playback attempt {attempt_index}/{attempt_count} response {result.get("status") or "unknown"}')
         if status_server_override:
@@ -2356,6 +2364,7 @@ def run_monitor_live_stream(
         runtime_mode=runtime_mode,
         status_callback=status_callback,
         progress_callback=progress.emit,
+        stop_event=stop_event,
     )
 
     _raise_if_cancelled(stop_event)
@@ -2466,6 +2475,7 @@ def run_monitor_live_stream(
             fast_live_start=fast_live_start,
             progress_callback=progress.emit,
         )
+        _raise_if_cancelled(stop_event)
         _check_device_login(config, result)
         progress.emit(f'Live attempt {attempt_index}/{attempt_count} response {result.get("status") or "unknown"}')
         if status_server_override:
