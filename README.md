@@ -76,7 +76,8 @@ Cloud ID mode supports live video, recording operations and camera Wi-Fi setting
 - The GUI decodes each stream at its **source resolution**, including HD. It scales the image only to fit the window, preserving aspect ratio. PNG screenshots use the selected layout before window scaling.
 - **Horizontal / Vertical** changes the layout for cameras that combine two views into a stacked frame. Use Vertical to keep the original frame arrangement; Horizontal splits and places the two views side by side.
 - Double-click the video, press **F11** or use the fullscreen icon to expand the player. Move the pointer to the bottom edge to reveal the controls. Press **Esc** to restore the window and sidebar.
-- The crosshair icon opens **PTZ** directional controls during live viewing on supported cameras.
+- On supported cameras, hold an arrow key in **Live** or hold a direction in the **PTZ** panel (crosshair icon). Release to stop. Moving the pointer off a held button or switching away from the window also stops movement.
+- Live view displays the latest decoded frame, skipping older frames when rendering falls behind. Recordings keep their ordered playback queue.
 - **Camera Wi-Fi** in the gear menu scans networks visible to the camera. Select an SSID from the list and enter its Wi-Fi password. Applying settings stops playback and can disconnect the camera. Successful joining of a new network still needs verification on the target camera.
 
 The current GUI video decoder is configured for **H.265/HEVC**. H.264 playback is not implemented. There is no built-in RTSP/HTTP restreaming server or multi-camera grid.

@@ -4,6 +4,8 @@ import base64
 import json
 import queue
 import struct
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,8 +54,35 @@ class BinaryPtzRequest:
 class PtzCommandQueue:
     def __init__(self) -> None:
         self._queue: queue.Queue[Any] = queue.Queue()
+        self._lock = threading.Lock()
+        self._direction = ""
+        self._expires = 0.0
+
+    def hold(self, direction: str) -> None:
+        # A held button describes the desired motion, not a series of pulses.
+        with self._lock:
+            self._direction = direction
+            self._expires = time.monotonic() + 1.2
+
+    def renew(self) -> bool:
+        with self._lock:
+            now = time.monotonic()
+            if not self._direction or now >= self._expires:
+                return False
+            self._expires = now + 1.2
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            self._direction = ""
+
+    def held_direction(self) -> str:
+        # The network thread can stop the camera even if Tk stops responding.
+        with self._lock:
+            return self._direction if time.monotonic() < self._expires else ""
 
     def clear(self) -> None:
+        self.release()
         while True:
             try:
                 self._queue.get_nowait()

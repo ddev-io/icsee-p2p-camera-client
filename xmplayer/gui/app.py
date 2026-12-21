@@ -44,6 +44,9 @@ class _PlaybackSession:
         self.cancelled = threading.Event()
         self.attempt_stop = threading.Event()
         self.ptz = PtzCommandQueue()
+        # FFmpeg publishes only the latest decoded live frame. Recordings use
+        # the ordered playback queue so that slow rendering doesn't skip clips.
+        self.live_frames: deque[Any] = deque(maxlen=1)
         self.media_seen = False
         self.decoder: FFmpegStreamDecoder | None = None
         self.audio: G711AudioPlayer | None = None
@@ -53,6 +56,7 @@ class _PlaybackSession:
         self.cancelled.set()
         self.attempt_stop.set()
         self.ptz.clear()
+        self.live_frames.clear()
         # A network call or a write to FFmpeg can still be blocking the worker.
         if self.decoder is not None or self.audio is not None:
             threading.Thread(target=self.release_media, daemon=True, name='xmplayer-media-stop').start()
@@ -325,6 +329,8 @@ def _create_monitor_app(config: MonitorConfig):
             self._message_viewer_zoom = 1.0
             self._message_viewer_zoom_var: Any | None = None
             self._ptz_panel_visible = False
+            self._ptz_renew_id: str | None = None
+            self._ptz_input = ''
             self._rendered_frame_count = 0
             self._recording_playback_started_at = 0.0
             self._last_elapsed = -1
@@ -572,10 +578,18 @@ def _create_monitor_app(config: MonitorConfig):
                 padx=8,
                 pady=4,
             ).grid(row=0, column=0, columnspan=3, sticky='ew')
-            tk.Button(self.ptz_panel, text='Up', command=lambda: self._send_ptz_pulse('up'), **button_style).grid(row=1, column=1, padx=4, pady=4)
-            tk.Button(self.ptz_panel, text='Left', command=lambda: self._send_ptz_pulse('left'), **button_style).grid(row=2, column=0, padx=4, pady=4)
-            tk.Button(self.ptz_panel, text='Right', command=lambda: self._send_ptz_pulse('right'), **button_style).grid(row=2, column=2, padx=4, pady=4)
-            tk.Button(self.ptz_panel, text='Down', command=lambda: self._send_ptz_pulse('down'), **button_style).grid(row=3, column=1, padx=4, pady=(4, 8))
+            for name, row, col in [('Up', 1, 1), ('Left', 2, 0), ('Right', 2, 2), ('Down', 3, 1)]:
+                button = tk.Button(self.ptz_panel, text=name, **button_style)
+                button.grid(row=row, column=col, padx=4, pady=(4, 8 if row == 3 else 4))
+                button.bind('<ButtonPress-1>', lambda e, d=name: self._start_ptz(d, 'mouse'))
+                button.bind('<ButtonRelease-1>', lambda e: self._stop_ptz('mouse'))
+                button.bind('<Leave>', lambda e: self._stop_ptz('mouse'))
+                button.bind('<KeyPress-space>', lambda e, d=name: self._start_ptz(d, 'space') or 'break')
+                button.bind('<KeyRelease-space>', lambda e: self._stop_ptz('space'))
+                self.bind(f'<KeyPress-{name}>', lambda e, d=name: self._ptz_arrow(d))
+                self.bind(f'<KeyRelease-{name}>', lambda e, d=name: self._stop_ptz(d))
+            self.bind('<FocusOut>', lambda e: self._stop_ptz() if e.widget is self else None, add='+')
+            self.bind('<Unmap>', lambda e: self._stop_ptz() if e.widget is self else None, add='+')
 
         def _ptz_controls_enabled(self) -> bool:
             return self._worker_alive() and self._current_recording is None and not self._closing
@@ -592,27 +606,55 @@ def _create_monitor_app(config: MonitorConfig):
             self._ptz_panel_visible = True
 
         def _hide_ptz_panel(self) -> None:
+            self._stop_ptz()
             self._ptz_panel_visible = False
             if hasattr(self, 'ptz_panel'):
                 self.ptz_panel.place_forget()
 
-        def _send_ptz_pulse(self, direction: str, *, hold: float = 0.65) -> None:
-            if not self._ptz_controls_enabled():
-                self._hide_ptz_panel()
+        def _ptz_arrow(self, direction: str) -> str | None:
+            if self._message_viewer is not None:
+                if direction in ('Up', 'Down'):
+                    return self._navigate_message_image(-1 if direction == 'Up' else 1)
+            elif self._active_section == 'live':
+                self._start_ptz(direction, direction)
+            return None
+
+        def _start_ptz(self, direction: str, source: str) -> None:
+            if (not self._ptz_controls_enabled() or not self._rendered_frame_count
+                    or self._message_viewer is not None or self._playback.attempt_stop.is_set()):
                 return
-            try:
-                code = self._playback.ptz.enqueue_pulse(direction, hold=hold, label=direction)
-            except Exception as exc:  # noqa: BLE001
-                self._set_state('Error', f'PTZ command failed: {exc}')
-                return
+            if self._ptz_input != source:
+                self._stop_ptz()
+            self._ptz_input = source
+            self._playback.ptz.hold(direction.lower())
+            if source == 'mouse' and self._ptz_renew_id is None:
+                self._ptz_renew_id = self.after(350, self._renew_ptz)
             self.detail_var.set(f'PTZ {direction}')
             self.overlay.place_forget()
+
+        def _renew_ptz(self) -> None:
+            self._ptz_renew_id = None
+            if self._ptz_controls_enabled() and self._playback.ptz.renew():
+                self._ptz_renew_id = self.after(350, self._renew_ptz)
+            else:
+                self._stop_ptz()
+
+        def _stop_ptz(self, source: str = '') -> None:
+            if not self._ptz_input or (source and source != self._ptz_input):
+                return
+            self._ptz_input = ''
+            self._playback.ptz.release()
+            self.detail_var.set(self._detail)
+            if self._ptz_renew_id is not None:
+                self.after_cancel(self._ptz_renew_id)
+                self._ptz_renew_id = None
 
         def _show_section(self, section: str) -> None:
             if section not in self._section_buttons:
                 section = 'live'
             if section == 'messages' and self.config_data.connection_mode == 'cloud_id':
                 return
+            self._stop_ptz()
             self._active_section = section
             for key, button in self._section_buttons.items():
                 self.ui.select(button, key == section)
@@ -1020,6 +1062,7 @@ def _create_monitor_app(config: MonitorConfig):
             image = self._message_full_images.get((message_index, image_index))
             if image is None:
                 return
+            self._stop_ptz()
             self._close_message_image()
             viewer = tk.Frame(self, bg=self.palette['surface'], bd=0, highlightthickness=0)
             self._message_viewer = viewer
@@ -1098,8 +1141,6 @@ def _create_monitor_app(config: MonitorConfig):
             if self._message_save_notice_var.get():
                 self._message_viewer_save_notice.place(relx=0.5, rely=0.97, relwidth=0.92, anchor='s')
 
-            self.bind('<Up>', lambda _event: self._navigate_message_image(-1))
-            self.bind('<Down>', lambda _event: self._navigate_message_image(1))
             self.bind('<plus>', lambda _event: self._change_message_viewer_zoom(0.2))
             self.bind('<KP_Add>', lambda _event: self._change_message_viewer_zoom(0.2))
             self.bind('<equal>', lambda _event: self._change_message_viewer_zoom(0.2))
@@ -1120,8 +1161,6 @@ def _create_monitor_app(config: MonitorConfig):
             self._message_viewer_zoom = 1.0
             self._message_viewer_zoom_var = None
             try:
-                self.unbind('<Up>')
-                self.unbind('<Down>')
                 self.unbind('<plus>')
                 self.unbind('<KP_Add>')
                 self.unbind('<equal>')
@@ -1431,7 +1470,7 @@ def _create_monitor_app(config: MonitorConfig):
                 'Layout': True,
                 'Fullscreen': True,
                 'Screenshot': screenshot,
-                'PTZ': worker_alive and not recording and available,
+                'PTZ': worker_alive and screenshot and not recording and available,
             }
             buttons = self._button_widgets
             for key, active in enabled.items():
@@ -1698,12 +1737,17 @@ def _create_monitor_app(config: MonitorConfig):
                         audio_player = None
                     if master_stop_event.is_set():
                         return
+
+                    def _on_frame(image) -> None:
+                        if master_stop_event.is_set() or self._closing or generation != self._session_generation:
+                            return
+                        if recording is None:
+                            playback.live_frames.append(image)
+                        else:
+                            self._ui_queue.put(('frame', image, generation))
+
                     decoder.start(
-                        on_frame=lambda image: (
-                            None
-                            if master_stop_event.is_set() or self._closing or generation != self._session_generation
-                            else self._ui_queue.put(('frame', image, generation))
-                        ),
+                        on_frame=_on_frame,
                         output_fps=self.config_data.playback_fps if recording is not None else None,
                         live=recording is None,
                         fast_recording_start=self.config_data.fast_recording_start,
@@ -1786,6 +1830,7 @@ def _create_monitor_app(config: MonitorConfig):
                             raise
                     finally:
                         session_stop_event.set()
+                        playback.ptz.release()
                     if capture is not None:
                         if generation == self._session_generation:
                             self._ui_queue.put(('capture', capture, generation))
@@ -1877,8 +1922,9 @@ def _create_monitor_app(config: MonitorConfig):
             if self._closing:
                 return
             try:
-                if self._pending_frames:
-                    frame = self._pending_frames.popleft()
+                frames = self._playback.live_frames if self._current_recording is None else self._pending_frames
+                if frames and not self._playback.cancelled.is_set():
+                    frame = frames.popleft()
                     if self._status != 'Live':
                         self._set_state('Live', 'Streaming')
                     self._render_frame(frame)
@@ -1914,9 +1960,7 @@ def _create_monitor_app(config: MonitorConfig):
                         if extra is not None and extra != self._session_generation:
                             continue
                         self._pending_frames.append(payload)
-                        frame_queue_limit = 90
-                        if self._current_recording is not None:
-                            frame_queue_limit = max(240, int(self.config_data.playback_fps * 60))
+                        frame_queue_limit = max(240, int(self.config_data.playback_fps * 60))
                         # Bound memory as well as frame count now that HD keeps
                         # the camera's full resolution.
                         frame_bytes = payload.width * payload.height * len(payload.getbands())

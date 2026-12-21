@@ -36,7 +36,7 @@ from .legacy_parsers import extract_possible_stream_urls
 from .agent_diagnostics import summarize_agent_response
 from .ams_regions import AMS_BASES, AmsCache, ams_candidates, normalize_ams_base
 from .legacy_signature import SignedHeadersInput, build_signed_headers, compute_signature
-from .ptz import build_binary_ptz_followup
+from .ptz import PtzCommandQueue, build_binary_ptz_followup
 
 
 DEFAULT_BOSS_BASES = [
@@ -4397,7 +4397,12 @@ class AgentTcpEncryptedClaimProbe:
         sock = _create_tcp_connection((host, port), timeout=timeout)
         _emit_progress(f"TCP connect response {host}:{port}")
         sock.settimeout(min(float(timeout), 0.2 if dynamic_followup_queue is not None else 1.0))
+        ptz = dynamic_followup_queue if isinstance(dynamic_followup_queue, PtzCommandQueue) else None
+        active_direction = ""
         try:
+            if ptz is not None:
+                # Do not delay a short press/release pair waiting for TCP ACKs.
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if stop_event is not None and stop_event.is_set():
                 result["status"] = "cancelled"
                 return result
@@ -4963,9 +4968,9 @@ class AgentTcpEncryptedClaimProbe:
                 controller_keepalive_next_at = now + controller_keepalive_interval
                 end_time = max(end_time, controller_keepalive_next_at + controller_keepalive_grace)
 
-            def _send_followup_dict(followup: dict[str, Any]) -> bool:
+            def _send_followup_dict(followup: dict[str, Any], *, releasing_ptz: bool = False) -> bool:
                 nonlocal followup_send_error
-                if stop_event is not None and stop_event.is_set():
+                if not releasing_ptz and stop_event is not None and stop_event.is_set():
                     return False
                 followup_cipher, sent_summary = _prepare_followup_send(followup)
                 _emit_progress(f"TCP request {_tcp_progress_payload(sent_summary)}")
@@ -5010,6 +5015,34 @@ class AgentTcpEncryptedClaimProbe:
                     or plain_handoff_live_data_seen.is_set()
                 ):
                     return False
+                return True
+
+            def _sync_ptz(direction: str) -> bool:
+                # Only this thread may advance the control socket's TX stream.
+                # Release the previous direction before starting a new one.
+                nonlocal active_direction, dynamic_followups_enqueued, dynamic_followups_sent
+                if direction == active_direction:
+                    return True
+                for target, preset in ((active_direction, -1), (direction, 65535)):
+                    if not target:
+                        continue
+                    try:
+                        followup = build_binary_ptz_followup(
+                            {"wire_mode": "opptz", "direction": target, "preset": preset},
+                            runtime_session_id=int(runtime_session_id_live),
+                            msg_id=_next_dynamic_followup_msg_id(),
+                            communicate_key=current_dataenc_key,
+                        )
+                    except (ValueError, RuntimeError) as exc:
+                        _emit_progress(f"PTZ request build failed: {exc}")
+                        if ptz is not None:
+                            ptz.release()
+                        return preset != -1
+                    dynamic_followups_enqueued += 1
+                    if not _send_followup_dict(followup, releasing_ptz=preset == -1):
+                        return False
+                    dynamic_followups_sent += 1
+                    active_direction = target if preset == 65535 else ""
                 return True
 
             def _drain_dynamic_followup_queue() -> None:
@@ -5444,6 +5477,11 @@ class AgentTcpEncryptedClaimProbe:
                     remaining = followup_next_due_at - time.time()
                     if remaining <= 0 or not select.select([sock], [], [], remaining)[0]:
                         return b""
+                elif ptz is not None and (plain_handoff_live_data_seen.is_set() or saw_data_frame):
+                    # Handshake reads can leave a long timeout on this socket.
+                    # Bound only the wait for incoming data, not sendall().
+                    if not select.select([sock], [], [], 0.015)[0]:
+                        return b""
                 return sock.recv(8192)
 
             def _request_next_file_page(summary: dict[str, Any]) -> bool:
@@ -5465,6 +5503,9 @@ class AgentTcpEncryptedClaimProbe:
 
             end_time = time.time() + max(0.5, capture_seconds)
             while time.time() < end_time and len(frames) < max_frames and not (stop_event is not None and stop_event.is_set()):
+                if ptz is not None and current_dataenc_key and (active_direction or _dynamic_followups_ready()):
+                    if not _sync_ptz(ptz.held_direction()):
+                        break
                 _drain_dynamic_followup_queue()
                 if not _send_due_dynamic_followups():
                     break
@@ -6033,6 +6074,9 @@ class AgentTcpEncryptedClaimProbe:
                     response_gated_followups = False
                     response_gated_followups_release_pending = False
 
+            # Stop before waiting for media shutdown, even on user cancellation.
+            if active_direction and not followup_send_error:
+                _sync_ptz("")
             if plain_handoff_thread is not None:
                 # Stop must interrupt the wait even before the first media packet.
                 deadline = time.monotonic() + plain_handoff_join_timeout
