@@ -412,5 +412,37 @@ class AgentTransportTests(unittest.TestCase):
         self.assertEqual(parsed['wire_terminator'], 'XXEE')
 
 
+class AgentProtocolResponseTests(unittest.TestCase):
+    @staticmethod
+    def response(**body):
+        return {'AgentProtocol': {'Header': {'MessageType': 'Ack'}, 'Body': body}}
+
+    def test_auto_without_randomstr_is_treated_as_tcp(self):
+        parsed = api.parse_agent_protocol_response(self.response(ProtocolMode='auto', AgentServerIp='192.0.2.10', AgentServerPort=6611))
+        self.assertEqual(parsed['protocol_mode'], 'tcp')
+        self.assertIsNone(parsed['random_str'])
+
+    def test_auto_match_is_case_insensitive_and_empty_randomstr_counts_as_missing(self):
+        parsed = api.parse_agent_protocol_response(self.response(ProtocolMode='Auto', RandomStr=''))
+        self.assertEqual(parsed['protocol_mode'], 'tcp')
+        self.assertEqual(parsed['random_str'], '')
+
+    def test_auto_with_randomstr_stays_auto(self):
+        parsed = api.parse_agent_protocol_response(self.response(ProtocolMode='auto', RandomStr='ABCDEFGH'))
+        self.assertEqual(parsed['protocol_mode'], 'auto')
+        self.assertEqual(parsed['random_str'], 'ABCDEFGH')
+
+    def test_other_modes_are_unchanged(self):
+        for mode in ('tcp', 'udp', 'TCP', '', None):
+            with self.subTest(mode=mode):
+                parsed = api.parse_agent_protocol_response(self.response(ProtocolMode=mode))
+                self.assertEqual(parsed['protocol_mode'], mode)
+
+    def test_non_dict_input_returns_empty_dict(self):
+        for value in (None, [], 'auto', 42):
+            with self.subTest(value=value):
+                self.assertEqual(api.parse_agent_protocol_response(value), {})
+
+
 if __name__ == '__main__':
     unittest.main()

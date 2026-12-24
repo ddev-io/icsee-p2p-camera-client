@@ -686,6 +686,11 @@ def parse_agent_protocol_response(json_data: Any) -> dict[str, Any]:
     agent = json_data.get("AgentProtocol") if isinstance(json_data.get("AgentProtocol"), dict) else {}
     header = agent.get("Header") if isinstance(agent.get("Header"), dict) else {}
     body = agent.get("Body") if isinstance(agent.get("Body"), dict) else {}
+    random_str = body.get("RandomStr")
+    protocol_mode = body.get("ProtocolMode")
+    # Relay sends ProtocolMode "auto" without RandomStr for plain TCP; callers only take the tcp path.
+    if str(protocol_mode or "").lower() == "auto" and not random_str:
+        protocol_mode = "tcp"
     return {
         "message_type": header.get("MessageType"),
         "error_num": header.get("ErrorNum"),
@@ -694,8 +699,8 @@ def parse_agent_protocol_response(json_data: Any) -> dict[str, Any]:
         "agent_server_port": body.get("AgentServerPort"),
         "agent_server_lan_ip": body.get("AgentServerLanIp"),
         "agent_server_dns": body.get("AgentServerDNS"),
-        "random_str": body.get("RandomStr"),
-        "protocol_mode": body.get("ProtocolMode"),
+        "random_str": random_str,
+        "protocol_mode": protocol_mode,
     }
 
 
