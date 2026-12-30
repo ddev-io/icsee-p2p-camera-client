@@ -5,7 +5,6 @@ from io import BytesIO
 import importlib
 import json
 import queue
-import shutil
 import ssl
 import threading
 import time
@@ -16,6 +15,7 @@ from typing import Any
 import urllib.request
 
 from ..config.loader import MonitorConfig, load_monitor_config, validate_connection_credentials
+from ..config.settings import read_settings, save_settings
 from ..core.service import (
     _recording_key,
     CaptureArtifacts,
@@ -28,12 +28,13 @@ from ..core.service import (
     fetch_device_recordings,
     fetch_monitor_messages,
     run_monitor_live_stream,
-    run_recording_playback_stream,
 )
 from ..core.ptz import PtzCommandQueue
-from ..media.ffmpeg_player import FFmpegStreamDecoder
+from ..core.timeline import RecordingRange, playback_key
+from ..media.live_video import LiveVideoDecoder, LiveVideoError, load_av
 from ..media.audio_player import G711AudioPlayer
-from ..media.live_hevc import LiveXStreamHevcAssembler
+from ..media.recording_player import PLAYBACK_SPEEDS, RecordingPlayer
+from ..media.stream_stats import StreamStats
 from ..media.saving import SaveError, file_stem, save_message_image, save_recording
 
 
@@ -44,11 +45,13 @@ class _PlaybackSession:
         self.cancelled = threading.Event()
         self.attempt_stop = threading.Event()
         self.ptz = PtzCommandQueue()
-        # FFmpeg publishes only the latest decoded live frame. Recordings use
-        # the ordered playback queue so that slow rendering doesn't skip clips.
+        self.local_ptz_ready = threading.Event()
+        self.local_source = ""
+        self.stats = StreamStats()
+        self.clip: RecordingPlayer | None = None
+        self.clip_ended = False
         self.live_frames: deque[Any] = deque(maxlen=1)
         self.media_seen = False
-        self.decoder: FFmpegStreamDecoder | None = None
         self.audio: G711AudioPlayer | None = None
         self.media_lock = threading.Lock()
 
@@ -57,20 +60,14 @@ class _PlaybackSession:
         self.attempt_stop.set()
         self.ptz.clear()
         self.live_frames.clear()
-        # A network call or a write to FFmpeg can still be blocking the worker.
-        if self.decoder is not None or self.audio is not None:
+        if self.audio is not None:
             threading.Thread(target=self.release_media, daemon=True, name='xmplayer-media-stop').start()
 
     def release_media(self) -> None:
         with self.media_lock:
-            decoder, self.decoder = self.decoder, None
             audio, self.audio = self.audio, None
-        try:
-            if audio is not None:
-                audio.stop()
-        finally:
-            if decoder is not None:
-                decoder.stop()
+        if audio is not None:
+            audio.stop()
 
 
 def _load_palette(config: MonitorConfig) -> dict[str, str]:
@@ -140,18 +137,9 @@ def _save_device_id(config_path: Path, device_id: str) -> None:
     clean_device_id = str(device_id or '').strip()
     if not clean_device_id:
         raise ValueError('device ID is empty')
-    raw = json.loads(config_path.read_text(encoding='utf-8-sig'))
-    if not isinstance(raw, dict):
-        raise ValueError('desktop_monitor.json must contain an object')
+    raw = read_settings(config_path)
     raw['device_id'] = clean_device_id
-    local_config_path = config_path.with_name('desktop_monitor.local.json')
-    temporary_path = local_config_path.with_suffix(local_config_path.suffix + '.tmp')
-    try:
-        temporary_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        temporary_path.replace(local_config_path)
-    finally:
-        if temporary_path.exists():
-            temporary_path.unlink()
+    save_settings(config_path, raw)
 
 
 def _fit_size(src_w: int, src_h: int, box_w: int, box_h: int) -> tuple[int, int]:
@@ -238,7 +226,7 @@ def _create_monitor_app(config: MonitorConfig):
     import tkinter as tk
     from tkinter import filedialog, messagebox
     from PIL import Image, ImageTk
-    from .archive import ArchivePanel, duration_text
+    from .archive import ArchivePanel, clock_text, duration_text
     from .controls import Controls
     from .events import EventCard, day_heading, event_time
     from .wifi import CameraWifiDialog
@@ -254,7 +242,8 @@ def _create_monitor_app(config: MonitorConfig):
             self.ImageTk = ImageTk
             self.ui = Controls(self, palette)
             self.minsize(self.ui.px(720), self.ui.px(440))
-            self.title(f"xmplayer - {config.device_name}")
+            name = config.local_ip if config.connection_mode == 'local_ip' else config.device_name
+            self.title(f"xmplayer - {name}")
             self.geometry(f"{config.window.width}x{config.window.height}")
             self.configure(bg=self.palette['bg'])
             if not config.window.start_fullscreen:
@@ -270,6 +259,8 @@ def _create_monitor_app(config: MonitorConfig):
             self._messages_worker: threading.Thread | None = None
             self._download_worker: threading.Thread | None = None
             self._download_stop_event = threading.Event()
+            self._downloads = {}  # Insertion order, including the active file.
+            self._download_results = {}
             self._download_recording_key: tuple[str, str, str, int] | None = None
             self._save_directory = Path.home() / 'Downloads'
             if not self._save_directory.is_dir():
@@ -278,7 +269,6 @@ def _create_monitor_app(config: MonitorConfig):
             self._last_source_image = None
             self._last_pil_image = None
             self._last_tk_image = None
-            self._pending_frames: deque[Any] = deque()
             self._frame_interval_ms = max(int(1000 / max(config.playback_fps, 1.0)), 16)
             self._session_idle_reconnect_seconds = max(2.0, 24.0 / max(config.playback_fps, 1.0))
             self._poll_after_id: str | None = None
@@ -288,6 +278,7 @@ def _create_monitor_app(config: MonitorConfig):
             self._stop_pending = False
             self._session_generation = 0
             self._recordings_generation = 0
+            self._recordings_stop = threading.Event()
             self._messages_generation = 0
             self._button_widgets: dict[str, Any] = {}
             self._section_buttons: dict[str, Any] = {}
@@ -301,7 +292,11 @@ def _create_monitor_app(config: MonitorConfig):
             self._windowed_geometry = ''
             self._current_quality = config.default_quality
             self._video_layout = 'horizontal' if config.display_mode == 'stacked_split' else 'vertical'
-            self._current_recording: RecordingItem | None = None
+            self._layout_choice = tk.StringVar(self, value=self._video_layout)
+            self._speed = tk.DoubleVar(self, value=1)
+            self._stats_visible = tk.BooleanVar(self, value=False)
+            self._next_stats = 0.0
+            self._current_recording: RecordingItem | RecordingRange | None = None
             self._status = 'Idle'
             self._detail = 'Ready to start'
             self._capture_artifacts: CaptureArtifacts | None = None
@@ -332,15 +327,20 @@ def _create_monitor_app(config: MonitorConfig):
             self._ptz_renew_id: str | None = None
             self._ptz_input = ''
             self._rendered_frame_count = 0
-            self._recording_playback_started_at = 0.0
-            self._last_elapsed = -1
+            self._restart_position = (0, False)
+            self._drag_time = None
+            self._seek_timer = None
+            self._key_time = None
+            self._last_elapsed = None
             self._notice_after_id = None
             self._control_state = None
 
             self._build_ui()
             self.protocol('WM_DELETE_WINDOW', self._on_close)
             self.bind('<Escape>', self._on_escape)
+            self.bind('<space>', self._space_pause)
             self.bind('<F11>', lambda _event: self._toggle_fullscreen() if self._message_viewer is None else None)
+            self.bind('<F3>', self._toggle_stats)
             self._poll_after_id = self.after(80, self._poll_queue)
             self._playback_after_id = self.after(self._frame_interval_ms, self._playback_tick)
             self._set_state('Idle', 'Ready to start')
@@ -361,25 +361,30 @@ def _create_monitor_app(config: MonitorConfig):
             ui.hint(self.status_label, self.detail_var.get)
             self.settings = tk.Menu(self, tearoff=False, bg=p['soft'], fg=p['text'],
                                     activebackground=p['selected'], activeforeground=p['highlight'])
-            mode = 'Cloud ID' if config.connection_mode == 'cloud_id' else 'App account'
+            local = config.connection_mode == 'local_ip'
+            mode = {'local_ip': 'Local IP', 'cloud_id': 'Cloud ID', 'account': 'App account'}[config.connection_mode]
             self.settings.add_command(label=f'Connection...   ({mode})', command=self._change_connection)
             self.settings.add_command(label='Camera Wi-Fi...', command=self._open_wifi_settings)
             self.settings.add_separator()
+            self.settings.add_checkbutton(label='Stream statistics', accelerator='F3',
+                                          variable=self._stats_visible, command=self._update_stats,
+                                          selectcolor=p['highlight'])
             self.settings.add_command(label='Fullscreen     F11', command=self._toggle_fullscreen)
 
             brand = tk.Label(self.header, image=ui.icon('video', 'highlight', 23), bg=p['panel'])
             brand.pack(side='left', padx=(0, px(8)))
-            self.device_label = tk.Label(self.header, text=config.device_name, font=('Segoe UI Semibold', 13),
+            title = config.local_ip if local else config.device_name
+            self.device_label = tk.Label(self.header, text=title, font=('Segoe UI Semibold', 13),
                                          anchor='w', bg=p['panel'], fg=p['text'], padx=0)
             self.device_label.pack(side='left', padx=(0, px(28)))
-            ui.hint(self.device_label, config.device_name)
+            ui.hint(self.device_label, title)
             self.header.bind('<Configure>', self._fit_header)
             for key, label in (('live', 'Live'), ('recordings', 'Archive'), ('messages', 'Events')):
                 button = ui.button(self.header, lambda name=key: self._show_section(name),
                                    text=label, icon=key, padx=12, variant='Tab')
                 button.pack(side='left', padx=px(2))
                 self._section_buttons[key] = button
-                if key == 'messages' and config.connection_mode == 'cloud_id':
+                if key == 'messages' and config.connection_mode != 'account':
                     ui.set_enabled(button, False)
                     ui.hint(button, 'Events require an app account')
 
@@ -407,6 +412,10 @@ def _create_monitor_app(config: MonitorConfig):
             self.video_mode_var = tk.StringVar()
             self.video_mode_badge = tk.Label(self.video_frame, textvariable=self.video_mode_var,
                                              bg=p['panel'], font=('Segoe UI Semibold', 9), padx=px(10), pady=px(5))
+            self.stats_label = tk.Label(self.video_frame, bg=p['panel'], fg=p['text'],
+                                        font=('Segoe UI', 9), justify='left', padx=px(10), pady=px(6))
+            self.stats_label.bind('<Button-1>', self._toggle_stats)
+            ui.hint(self.stats_label, 'Decoded video and compressed video rate. Click to hide (F3).')
             self.overlay_var = tk.StringVar()
             self.overlay_bg = p['panel']
             self.overlay = tk.Label(self.video_frame, textvariable=self.overlay_var, fg=p['text'],
@@ -456,6 +465,7 @@ def _create_monitor_app(config: MonitorConfig):
             self.archive = ArchivePanel(
                 self.sidebar, self.section_host, ui, refresh=self._refresh_recordings,
                 play=self._on_recording_play, save=self._save_recording, cancel=self._cancel_recording_save,
+                clear_queue=self._clear_download_queue,
             )
             self.events = self._build_messages_page(self.sidebar)
             self._show_section('live')
@@ -469,7 +479,7 @@ def _create_monitor_app(config: MonitorConfig):
                 ('Reconnect', 'refresh', self._on_reconnect, 'Reconnect or restart recording'),
                 ('Fullscreen', 'fullscreen', self._toggle_fullscreen, 'Fullscreen (F11)'),
                 ('Screenshot', 'screenshot', self._save_screenshot, 'Save screenshot'),
-                ('Layout', self._video_layout, self._toggle_video_layout, 'Switch horizontal / vertical layout'),
+                ('Layout', self._video_layout, self._open_layout, 'Choose lens or video layout'),
                 ('PTZ', 'ptz', self._toggle_ptz_panel, 'Pan and tilt'),
             ):
                 primary = key in ('Play', 'Stop')
@@ -484,18 +494,45 @@ def _create_monitor_app(config: MonitorConfig):
                 btn = ui.button(self.quality_switch, command, text=name, tip=f'{name} live stream', variant='Tab')
                 btn.pack(side='left')
                 self._button_widgets[name] = btn
+            menu_options = dict(tearoff=False, bg=p['soft'], fg=p['text'],
+                                activebackground=p['selected'], activeforeground=p['highlight'])
+            self.layout_menu = tk.Menu(self, **menu_options)
+            for value, label in (('horizontal', 'Side by side'), ('vertical', 'Original frame'),
+                                 ('upper', 'Top lens'), ('lower', 'Bottom lens')):
+                if value == 'upper':
+                    self.layout_menu.add_separator()
+                self.layout_menu.add_radiobutton(label=label, value=value, variable=self._layout_choice,
+                                                 command=self._choose_layout, selectcolor=p['highlight'])
             self.clip_info = tk.Frame(bar, bg=p['panel'])
+            self.pause_button = ui.button(
+                self.clip_info, self._toggle_pause, icon='pause', size=19, padx=7,
+                tip=lambda: 'Resume (Space)' if self._is_paused() else 'Pause (Space)')
+            self.pause_button.pack(side='left', padx=(0, px(6)))
+            self.speed_menu = tk.Menu(self, **menu_options)
+            for speed in PLAYBACK_SPEEDS:
+                self.speed_menu.add_radiobutton(label=f'{speed:g}×', value=speed, variable=self._speed,
+                                                command=self._choose_speed, selectcolor=p['highlight'])
+            self.speed_button = ui.button(
+                self.clip_info, lambda: self._popup_above(self.speed_menu, self.speed_button),
+                text='1×', variant='Tab', padx=6, pady=4, tip='Playback speed · Audio at 1× only')
+            self.speed_button.pack(side='left', padx=(0, px(6)))
             self.clip_time = tk.Label(self.clip_info, bg=p['panel'], fg=p['text'], font=('Segoe UI', 10))
             self.clip_time.pack(side='left', padx=(0, px(10)))
-            self.clip_track = tk.Frame(self.clip_info, bg=p['border'], height=px(4))
+            self.clip_track = tk.Canvas(self.clip_info, bg=p['panel'], height=px(28), width=px(90),
+                                        bd=0, highlightthickness=0, cursor='hand2')
             self.clip_track.pack(side='left', fill='x', expand=True, padx=(0, px(12)))
-            self.clip_fill = tk.Frame(self.clip_track, bg=p['highlight'])
+            self.clip_track.bind('<Configure>', lambda _event: self._update_clip_time(force=True))
+            self.clip_track.bind('<Button-1>', self._drag_seek)
+            self.ui.hint(self.clip_track, 'Click or drag to seek anywhere in the recording (Left / Right for 5 s)')
+            self.clip_track.bind('<B1-Motion>', self._drag_seek)
+            self.clip_track.bind('<ButtonRelease-1>', self._release_seek)
 
         def _fit_header(self, event) -> None:
             from tkinter import font
             face = font.Font(font=self.device_label.cget('font'))
             limit = min(self.ui.px(300), max(self.ui.px(105), event.width - self.ui.px(560)))
-            name = self.config_data.device_name
+            config = self.config_data
+            name = config.local_ip if config.connection_mode == 'local_ip' else config.device_name
             if face.measure(name) > limit:
                 name = name[:80]
                 while name and face.measure(name + '…') > limit:
@@ -539,9 +576,9 @@ def _create_monitor_app(config: MonitorConfig):
                 self._on_close()
 
         def _connection_busy(self) -> bool:
-            return bool(self._playback_workers()) or any(
+            return self._download_worker_alive() or bool(self._playback_workers()) or any(
                 worker is not None and worker.is_alive()
-                for worker in (self._recordings_worker, self._messages_worker, self._download_worker))
+                for worker in (self._recordings_worker, self._messages_worker))
 
         def _open_wifi_settings(self) -> None:
             if self._download_worker_alive():
@@ -592,7 +629,8 @@ def _create_monitor_app(config: MonitorConfig):
             self.bind('<Unmap>', lambda e: self._stop_ptz() if e.widget is self else None, add='+')
 
         def _ptz_controls_enabled(self) -> bool:
-            return self._worker_alive() and self._current_recording is None and not self._closing
+            return (self._worker_alive() and self._current_recording is None and not self._closing
+                    and (self.config_data.connection_mode != 'local_ip' or self._playback.local_ptz_ready.is_set()))
 
         def _toggle_ptz_panel(self) -> None:
             if not self._ptz_controls_enabled():
@@ -612,9 +650,14 @@ def _create_monitor_app(config: MonitorConfig):
                 self.ptz_panel.place_forget()
 
         def _ptz_arrow(self, direction: str) -> str | None:
+            if self.focus_get() is self.archive.time_entry:
+                return None
             if self._message_viewer is not None:
                 if direction in ('Up', 'Down'):
                     return self._navigate_message_image(-1 if direction == 'Up' else 1)
+            elif self._current_recording and direction in ('Left', 'Right'):
+                self._step_seek(-5 if direction == 'Left' else 5)
+                return 'break'
             elif self._active_section == 'live':
                 self._start_ptz(direction, direction)
             return None
@@ -652,7 +695,7 @@ def _create_monitor_app(config: MonitorConfig):
         def _show_section(self, section: str) -> None:
             if section not in self._section_buttons:
                 section = 'live'
-            if section == 'messages' and self.config_data.connection_mode == 'cloud_id':
+            if section == 'messages' and self.config_data.connection_mode != 'account':
                 return
             self._stop_ptz()
             self._active_section = section
@@ -687,7 +730,8 @@ def _create_monitor_app(config: MonitorConfig):
             return self._recordings_worker is not None and self._recordings_worker.is_alive()
 
         def _download_worker_alive(self) -> bool:
-            return self._download_worker is not None and self._download_worker.is_alive()
+            # The UI owns the job until it consumes the worker's terminal event.
+            return self._download_recording_key is not None
 
         def _refresh_recordings(self) -> None:
             if self._closing or self._recordings_worker_alive() or self._download_worker_alive():
@@ -700,7 +744,8 @@ def _create_monitor_app(config: MonitorConfig):
 
             def _worker() -> None:
                 try:
-                    recordings, meta = fetch_device_recordings(self.config_data, day=day, timeout=20)
+                    recordings, meta = fetch_device_recordings(
+                        self.config_data, day=day, timeout=20, stop_event=self._recordings_stop)
                     self._ui_queue.put(('recordings', recordings, {'meta': meta, 'generation': generation}))
                 except Exception as exc:  # noqa: BLE001
                     self._ui_queue.put(('recordings_error', str(exc), {'generation': generation}))
@@ -708,27 +753,56 @@ def _create_monitor_app(config: MonitorConfig):
             self._recordings_worker = threading.Thread(target=_worker, daemon=True, name='xmplayer-recordings-worker')
             self._recordings_worker.start()
 
+        def _sync_download_queue(self):
+            self.archive.set_downloads(self._downloads, self._download_results)
+
+        def _clear_download_queue(self):
+            for key in list(self._downloads):
+                if key != self._download_recording_key:
+                    del self._downloads[key]
+            self._sync_download_queue()
+
         def _save_recording(self, recording: RecordingItem) -> None:
-            if self._closing or self._download_worker_alive():
+            if self._closing:
                 return
-            download_key = _recording_key(recording)
-            self._download_recording_key = download_key
+            key = _recording_key(recording)
+            if key == self._download_recording_key:
+                return
+            if key in self._downloads:
+                del self._downloads[key]
+                self._sync_download_queue()
+                return
             if self._wifi_dialog is not None and self._wifi_dialog.winfo_exists():
                 self._set_recording_save_progress(0, 'Close Camera Wi-Fi before saving a recording.',
                                                    color=self.palette['warn'], active=False)
                 return
-            if not shutil.which(self.config_data.ffmpeg_path):
-                self._set_recording_save_progress(0, 'FFmpeg is required to save recordings as MP4. Check ffmpeg_path.',
-                                                   color=self.palette['danger'], active=False)
-                return
             selected = filedialog.asksaveasfilename(
-                parent=self, title='Save recording', initialdir=str(self._save_directory),
+                parent=self, title='Add to downloads' if self._downloads else 'Save recording',
+                initialdir=str(self._save_directory),
                 initialfile=f'recording_{file_stem(recording.start_time)}.mp4',
                 defaultextension='.mp4', filetypes=[('MP4 video', '*.mp4')])
-            if not selected:
+            if not selected or self._closing:
                 return
             destination = Path(selected)
+            if any(path == destination for _, path in self._downloads.values()):
+                messagebox.showwarning('Downloads', 'That filename is already in the queue.', parent=self)
+                return
             self._save_directory = destination.parent
+            if not self._downloads:
+                self._download_results.clear()
+            self._downloads[key] = (recording, destination)
+            self._download_results.pop(key, None)
+            if self._download_worker_alive():
+                self._sync_download_queue()
+            else:
+                self._start_next_download()
+
+        def _start_next_download(self):
+            if self._closing or not self._downloads or self._download_worker_alive():
+                return
+            download_key = self._download_recording_key = next(iter(self._downloads))
+            recording, destination = self._downloads[download_key]
+            self._sync_download_queue()
             previous_workers = self._playback_workers()
             self._on_stop()
             self._download_stop_event = threading.Event()
@@ -764,6 +838,39 @@ def _create_monitor_app(config: MonitorConfig):
             self._download_worker = threading.Thread(target=worker, name='xmplayer-recording-save')
             self._download_worker.start()
             self._set_state('Idle', 'Saving recording')
+
+        def _finish_download(self, key, kind, payload):
+            if key != self._download_recording_key:
+                return
+            self._download_worker = None
+            self._download_recording_key = None
+            del self._downloads[key]
+            if kind == 'download_done':
+                tone = 'warn' if payload.warning else 'highlight'
+                text = f'Saved: {payload.path}'
+                if payload.warning:
+                    text += f'\n{payload.warning}'
+            elif kind == 'download_cancelled':
+                tone, text = 'muted', 'Saving cancelled'
+            else:
+                tone, text = 'danger', f'Could not save recording: {payload}'
+            self._download_results[key] = (tone, text)
+            if self._downloads:
+                self._start_next_download()
+                return
+            self._sync_download_queue()
+            if len(self._download_results) > 1:
+                tones = [result[0] for result in self._download_results.values()]
+                saved = tones.count('highlight') + tones.count('warn')
+                text = f'Downloads finished · {saved} saved'
+                for label, color in [('failed', 'danger'), ('cancelled', 'muted'), ('warnings', 'warn')]:
+                    if color in tones:
+                        text += f' · {tones.count(color)} {label}'
+                tone = 'danger' if 'danger' in tones else 'warn' if 'warn' in tones else 'text'
+            self._set_recording_save_progress(100 if kind == 'download_done' else 0, text,
+                                               color=self.palette[tone], active=False)
+            if not self._worker_alive() and self._status == 'Idle':
+                self._set_state('Idle', 'Ready to start')
 
         def _cancel_recording_save(self) -> None:
             self._download_stop_event.set()
@@ -844,6 +951,8 @@ def _create_monitor_app(config: MonitorConfig):
                 self.messages_canvas.yview_scroll((-3 if event.delta > 0 else 3) * steps, 'units')
 
         def _refresh_messages(self) -> None:
+            if self.config_data.connection_mode != 'account':
+                return
             if self._closing or self._messages_worker_alive():
                 return
             self._messages_loaded = True
@@ -1195,36 +1304,127 @@ def _create_monitor_app(config: MonitorConfig):
             else:
                 self.clip_info.pack_forget()
                 self.quality_switch.pack(side='left')
-            if self._fullscreen or self._status != 'Live':
+            if self._fullscreen or self._status not in {'Live', 'Paused'}:
                 self.video_mode_badge.place_forget()
             else:
-                text = f'●  RECORDING    {recording.start_time}' if recording else '●  LIVE'
-                self.video_mode_var.set(text)
+                if isinstance(recording, RecordingRange):
+                    text = f'●  ARCHIVE    {recording.start.date()}'
+                else:
+                    text = f'●  RECORDING    {recording.start_time}' if recording else '●  LIVE'
+                self.video_mode_var.set('Ⅱ  PAUSED' if self._status == 'Paused' else text)
                 self.video_mode_badge.configure(fg=p['warn' if recording else 'highlight'])
                 self.video_mode_badge.place(x=self.ui.px(14), y=self.ui.px(14), anchor='nw')
                 self.video_mode_badge.lift()
             self._update_overlay()
 
+        def _is_paused(self):
+            return bool(self._playback.clip and self._playback.clip.paused)
+
+        def _space_pause(self, event):
+            if (self._current_recording and self._message_viewer is None
+                    and event.widget.winfo_class() not in ('Button', 'TButton', 'Entry', 'TEntry')):
+                self._toggle_pause()
+                return 'break'
+
+        def _toggle_pause(self):
+            clip = self._playback.clip
+            if (not self._current_recording or not clip or clip.finished
+                    or self._playback.cancelled.is_set() or self._closing):
+                return
+            clip.toggle_pause()
+            if self._rendered_frame_count:
+                self._set_state('Paused' if clip.paused else 'Live',
+                                'Recording paused' if clip.paused else 'Playing recording')
+            self._update_controls()
+
+        def _seek_limit(self):
+            return max(0, self._current_recording.duration_seconds - 1) if self._current_recording else 0
+
+        def _cancel_seek(self):
+            if self._seek_timer is not None:
+                self.after_cancel(self._seek_timer)
+                self._seek_timer = None
+            self._key_time = self._drag_time = None
+
+        def _step_seek(self, delta):
+            clip = self._playback.clip
+            if not self._seek_limit() or (not clip and not self._restart_pending):
+                return
+            position = self._restart_position[0] if self._restart_pending else int(clip.position)
+            base = self._key_time if self._key_time is not None else position
+            self._cancel_seek()
+            self._key_time = min(self._seek_limit(), max(0, base + delta))
+            self._update_clip_time(force=True)
+            self._seek_timer = self.after(180, self._commit_key_seek)
+
+        def _commit_key_seek(self):
+            self._seek_timer = None
+            self._seek_recording(self._key_time)
+
+        def _drag_seek(self, event):
+            if not self._seek_limit() or not (self._restart_pending or self._playback.clip):
+                return
+            self._cancel_seek()
+            pad = self.ui.px(7)
+            ratio = (event.x - pad) / max(1, self.clip_track.winfo_width() - 2 * pad)
+            self._drag_time = min(self._seek_limit(), max(0, int(ratio * self._current_recording.duration_seconds)))
+            self._update_clip_time(force=True)
+
+        def _release_seek(self, event):
+            if self._drag_time is not None:
+                self._drag_seek(event)
+                self._seek_recording(self._drag_time)
+
+        def _seek_recording(self, seconds):
+            self._cancel_seek()
+            clip = self._playback.clip
+            if (seconds is None or not self._current_recording or self._closing
+                    or self._download_worker_alive()):
+                return
+            if self._restart_pending:
+                self._restart_position = (seconds, self._restart_position[1])
+                self._update_clip_time(force=True)
+                return
+            if not clip:
+                return
+            if clip.seek(seconds):
+                self._update_clip_time(force=True)
+                return
+            self._start_session(reconnect=True, recording=self._current_recording,
+                                offset=seconds, paused=clip.paused)
+
         def _update_clip_time(self, *, force=False) -> None:
-            recording = self._current_recording
+            recording, clip = self._current_recording, self._playback.clip
             if recording is None:
                 return
-            started = self._recording_playback_started_at
-            elapsed = max(0, int(time.monotonic() - started)) if started else 0
-            if not force and elapsed == self._last_elapsed:
-                return
-            self._last_elapsed = elapsed
+            elapsed = self._restart_position[0] if self._restart_pending else (clip.position if clip else 0)
+            preview = self._drag_time if self._drag_time is not None else self._key_time
+            if preview is not None:
+                elapsed = preview
             total = recording.duration_seconds
-            if total > 0:
-                elapsed = min(elapsed, total)
-                self.clip_time.configure(text=f'{duration_text(elapsed)} / {duration_text(total)}')
-                self.clip_fill.place(x=0, y=0, relheight=1, relwidth=elapsed/total)
-            else:
+            start, end = clip.buffered() if clip and not self._restart_pending else (0, 0)
+            state = (int(elapsed * 5), int(start), int(end), total)
+            if not force and state == self._last_elapsed:
+                return
+            self._last_elapsed = state
+            self.archive.set_position(recording, elapsed)
+            track = self.clip_track
+            track.delete('all')
+            track.configure(cursor='hand2' if total > 1 else '')
+            if total <= 0:
                 self.clip_time.configure(text=duration_text(elapsed))
-                self.clip_fill.place_forget()
+                return
+            if isinstance(recording, RecordingRange):
+                self.clip_time.configure(text=clock_text(recording.day_start + int(elapsed)))
+            else:
+                self.clip_time.configure(text=f'{duration_text(elapsed)} / {duration_text(total)}')
+            self._seek_photo = self.ui.seek_bar(track.winfo_width(), total, elapsed, start, end,
+                                                preview is not None)
+            top = (track.winfo_height() - self._seek_photo.height()) // 2
+            track.create_image(0, top, anchor='nw', image=self._seek_photo)
 
         def _update_overlay(self) -> None:
-            if self._status in {'Live', 'Connecting', 'Retrying', 'Buffering'}:
+            if self._status in {'Live', 'Paused', 'Connecting', 'Retrying', 'Buffering'}:
                 self.overlay.place_forget()
                 return
             p = self.palette
@@ -1374,6 +1574,8 @@ def _create_monitor_app(config: MonitorConfig):
             status = state
             if state == 'Live':
                 status = 'Playing' if self._current_recording else 'Connected'
+                if self._playback.local_source:
+                    status = self._playback.local_source
             if state == 'Idle' and self._download_worker_alive():
                 status = 'Saving'
             color = 'muted' if state == 'Idle' else 'highlight'
@@ -1386,11 +1588,16 @@ def _create_monitor_app(config: MonitorConfig):
             if state != 'Live' and not self._rendered_frame_count:
                 self.video_label.configure(image='')
             self._update_mode_chrome()
+            self._update_stats()
             self._update_startup_progress(state, raw_detail)
             self._update_controls()
 
 
         def _handle_service_status(self, state: str, detail: str) -> None:
+            if self._current_recording and self._rendered_frame_count and state in {'Live', 'Connecting', 'Retrying', 'Buffering'}:
+                return
+            if state == 'Error' and self.config_data.connection_mode == 'local_ip':
+                self._playback.live_frames.clear()
             if state == 'Buffering' and self._rendered_frame_count > 0:
                 return
             if state == 'Live' and self._rendered_frame_count <= 0:
@@ -1400,7 +1607,6 @@ def _create_monitor_app(config: MonitorConfig):
             if state in {'Connecting', 'Retrying'}:
                 if (
                     self._playback.media_seen
-                    or self._pending_frames
                     or self._rendered_frame_count > 0
                     or self._status in {'Buffering', 'Live'}
                 ):
@@ -1455,6 +1661,7 @@ def _create_monitor_app(config: MonitorConfig):
             screenshot = self._last_pil_image is not None and self._rendered_frame_count > 0
             # This runs each queue tick. Only touch Tk when a control changes.
             state = (worker_alive, downloading, loading_events, restart_waiting, stopping, recording, screenshot,
+                     self._playback.local_ptz_ready.is_set(), self._is_paused(),
                      self._current_quality, self._video_layout, self._fullscreen, self._closing)
             if state == self._control_state:
                 return
@@ -1470,8 +1677,11 @@ def _create_monitor_app(config: MonitorConfig):
                 'Layout': True,
                 'Fullscreen': True,
                 'Screenshot': screenshot,
-                'PTZ': worker_alive and screenshot and not recording and available,
+                'PTZ': self._ptz_controls_enabled() and screenshot and available,
             }
+            self.ui.set_enabled(self.pause_button, recording and worker_alive and available and not self._closing)
+            self.pause_button.configure(image=self.ui.button_icon('play' if self._is_paused() else 'pause',
+                                                                  size=19, tone='highlight'))
             buttons = self._button_widgets
             for key, active in enabled.items():
                 self.ui.set_enabled(buttons[key], active and not self._closing)
@@ -1499,13 +1709,21 @@ def _create_monitor_app(config: MonitorConfig):
             self._current_recording = None
             self._start_session(reconnect=False)
 
-        def _on_recording_play(self, recording: RecordingItem) -> None:
-            if self._closing:
+        def _on_recording_play(self, recording: RecordingItem | RecordingRange, offset=None) -> None:
+            if self._closing or self._download_worker_alive():
                 return
-            if self._download_worker_alive():
+            # A day-ruler click is a seek, including while paused. A Files
+            # selection explicitly starts that original file from its beginning.
+            if offset is not None and playback_key(self._current_recording) == playback_key(recording):
+                self._seek_recording(offset)
                 return
+            paused = offset is not None and self._current_recording is not None and self._is_paused()
             self._current_recording = recording
-            self._start_session(reconnect=self._worker_alive(), recording=recording)
+            if offset or paused:
+                self._start_session(reconnect=self._worker_alive(), recording=recording,
+                                    offset=offset or 0, paused=paused)
+            else:
+                self._start_session(reconnect=self._worker_alive(), recording=recording)
 
         def _on_stop(self) -> None:
             self._cancel_restart_timer()
@@ -1536,11 +1754,45 @@ def _create_monitor_app(config: MonitorConfig):
             if self._worker_alive():
                 self._start_session(reconnect=True, recording=self._current_recording)
 
-        def _toggle_video_layout(self) -> None:
-            self._video_layout = 'vertical' if self._video_layout == 'horizontal' else 'horizontal'
+        def _popup_above(self, menu, button):
+            self.ui.hide_hint()
+            try:
+                menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() - menu.winfo_reqheight())
+            finally:
+                menu.grab_release()
+
+        def _open_layout(self):
+            self._layout_choice.set(self._video_layout)
+            self._popup_above(self.layout_menu, self._button_widgets['Layout'])
+
+        def _choose_layout(self):
+            self._video_layout = self._layout_choice.get()
             if self._last_source_image is not None and self._rendered_frame_count:
                 self._show_display_image(self._prepare_display_image(self._last_source_image))
             self._update_controls()
+
+        def _choose_speed(self):
+            speed = self._speed.get()
+            self.speed_button.configure(text=f'{speed:g}×')
+            self.ui.select(self.speed_button, speed != 1)
+            if self._playback.clip is not None:
+                self._playback.clip.set_speed(speed)
+
+        def _toggle_stats(self, _event=None):
+            if self._message_viewer is None:
+                self._stats_visible.set(not self._stats_visible.get())
+                self._update_stats()
+
+        def _update_stats(self):
+            self._next_stats = time.monotonic() + 0.5
+            if (not self._stats_visible.get() or self._status not in {'Live', 'Paused'}
+                    or not self._rendered_frame_count or self._last_source_image is None):
+                self.stats_label.place_forget()
+                return
+            text = self._playback.stats.text(self._last_source_image, self._is_paused())
+            self.stats_label.configure(text=text)
+            self.stats_label.place(relx=1, x=-self.ui.px(14), y=self.ui.px(14), anchor='ne')
+            self.stats_label.lift()
 
         def _toggle_fullscreen(self) -> None:
             if self._closing:
@@ -1602,7 +1854,7 @@ def _create_monitor_app(config: MonitorConfig):
                 left <= pointer_x < left + width
                 and top + max(height - reveal_height, 0) <= pointer_y < top + height
             )
-            if near_bottom:
+            if near_bottom or self._drag_time is not None:
                 if self.toolbar.winfo_manager() != 'place':
                     # Overlay the existing controls without resizing the video.
                     self.toolbar.place(in_=self.video_frame, relx=0, rely=1, relwidth=1, anchor='sw')
@@ -1645,35 +1897,26 @@ def _create_monitor_app(config: MonitorConfig):
 
 
         def _stop_current_session(self) -> None:
+            self._cancel_seek()
             self._playback.cancel()
             # A cancelled startup may still be inside a blocking HTTP request.
             # Its generation has already been invalidated by the caller.
-            if not self._rendered_frame_count and self._worker is not None:
+            if self._worker is not None and (self._playback.clip is not None or not self._rendered_frame_count or
+                                             self.config_data.connection_mode == 'local_ip'):
                 self._cancelled_workers.add(self._worker)
                 self._worker = None
             self._hide_ptz_panel()
-            self._pending_frames.clear()
             self._rendered_frame_count = 0
-            self._recording_playback_started_at = 0.0
 
-        def _start_session(self, *, reconnect: bool, recording: RecordingItem | None = None) -> None:
+        def _start_session(self, *, reconnect: bool, recording: RecordingItem | RecordingRange | None = None,
+                           offset: int = 0, paused: bool = False) -> None:
             if self._download_worker_alive():
                 self._set_state('Idle', 'Wait for the recording to finish saving, or cancel it first')
                 return
             if self._closing:
                 return
-            if not shutil.which(self.config_data.ffmpeg_path):
-                from tkinter import messagebox
-
-                message = (
-                    'FFmpeg is required to play live video and recordings.\n\n'
-                    f'FFmpeg not found: {self.config_data.ffmpeg_path}\n\n'
-                    'Install FFmpeg or set ffmpeg_path to its executable in the configuration.'
-                )
-                self._set_state('Error', 'FFmpeg not found. Video playback is unavailable.')
-                self._update_controls()
-                messagebox.showerror('Video playback unavailable', message, parent=self)
-                return
+            self._cancel_seek()
+            self._restart_position = (offset, paused)
             if reconnect and self._worker_alive():
                 self._cancel_restart_timer()
                 self._session_generation += 1
@@ -1681,6 +1924,9 @@ def _create_monitor_app(config: MonitorConfig):
                 self._restart_pending = True
                 self._stop_pending = False
                 self._stop_current_session()
+                if recording is not None and not self._worker_alive():
+                    self._restart_when_idle()
+                    return
                 self._set_state('Retrying', 'Restarting recording playback' if recording is not None else 'Restarting live chain')
                 self._schedule_restart()
                 self._update_controls()
@@ -1693,21 +1939,29 @@ def _create_monitor_app(config: MonitorConfig):
             self._hide_ptz_panel()
             generation = self._session_generation
             self._playback = _PlaybackSession()
+            if recording is not None:
+                self._playback.clip = RecordingPlayer(self.config_data, recording, self._playback.attempt_stop,
+                                                      offset, paused, speed=self._speed.get(), stats=self._playback.stats)
             self._capture_artifacts = None
-            self._pending_frames.clear()
             self._rendered_frame_count = 0
-            self._recording_playback_started_at = 0.0
             self._current_recording = recording
-            self._set_state('Connecting', 'Preparing recording playback' if recording is not None else 'Preparing live chain')
+            detail = 'Preparing recording playback' if recording is not None else 'Preparing live chain'
+            if self.config_data.connection_mode == 'local_ip':
+                detail = 'Connecting directly'
+            if recording is not None and offset:
+                detail = f'Seeking to {duration_text(offset)}'
+                if isinstance(recording, RecordingRange):
+                    detail = 'Seeking to ' + clock_text(recording.day_start + offset)
+            self._set_state('Connecting', detail)
             quality = self._current_quality
-            self._worker = threading.Thread(target=self._session_worker, args=(generation, quality, self._playback, recording), daemon=True)
+            self._worker = threading.Thread(target=self._session_worker, args=(generation, quality, self._playback), daemon=True)
             self._worker.start()
             self._update_controls()
 
         def _restart_when_idle(self) -> None:
             if self._closing:
                 return
-            if self._worker_alive():
+            if self._worker_alive() or self._drag_time is not None or self._key_time is not None:
                 self._restart_after_id = self.after(150, self._restart_when_idle)
                 return
             self._restart_after_id = None
@@ -1715,21 +1969,33 @@ def _create_monitor_app(config: MonitorConfig):
                 self._update_controls()
                 return
             self._restart_pending = False
-            self._start_session(reconnect=False, recording=self._current_recording)
+            offset, paused = self._restart_position
+            self._start_session(reconnect=False, recording=self._current_recording, offset=offset, paused=paused)
 
         def _session_worker(
             self,
             generation: int,
             quality: str,
             playback: _PlaybackSession,
-            recording: RecordingItem | None = None,
         ) -> None:
             master_stop_event = playback.cancelled
             try:
+                if master_stop_event.is_set():
+                    return
+                if playback.clip is not None:
+                    try:
+                        playback.clip.run(master_stop_event,
+                                          lambda state, detail: self._queue_status(generation, state, detail))
+                    except MonitorCaptureError:
+                        raise
+                    except Exception:
+                        raise MonitorCaptureError('Could not decode the recording.') from None
+                    if not master_stop_event.is_set():
+                        self._ui_queue.put(('recording_end', None, generation))
+                    return
                 with playback.media_lock:
                     if master_stop_event.is_set():
                         return
-                    decoder = playback.decoder = FFmpegStreamDecoder(self.config_data.ffmpeg_path)
                     audio_player = G711AudioPlayer()
                     if audio_player.start():
                         playback.audio = audio_player
@@ -1738,36 +2004,54 @@ def _create_monitor_app(config: MonitorConfig):
                     if master_stop_event.is_set():
                         return
 
-                    def _on_frame(image) -> None:
-                        if master_stop_event.is_set() or self._closing or generation != self._session_generation:
-                            return
-                        if recording is None:
-                            playback.live_frames.append(image)
-                        else:
-                            self._ui_queue.put(('frame', image, generation))
+                def _on_frame(image) -> None:
+                    if master_stop_event.is_set() or self._closing or generation != self._session_generation:
+                        return
+                    playback.live_frames.append(image)
 
-                    decoder.start(
-                        on_frame=_on_frame,
-                        output_fps=self.config_data.playback_fps if recording is not None else None,
-                        live=recording is None,
-                        fast_recording_start=self.config_data.fast_recording_start,
-                    )
+                audio = audio_player.write_g711 if audio_player is not None else None
+                if self.config_data.connection_mode == 'local_ip':
+                    from ..core.local_ip import LocalError
+                    from ..media.local_video import play_local
+
+                    def local_frame(image, source):
+                        playback.local_source = source
+                        playback.media_seen = True
+                        _on_frame(image)
+
+                    try:
+                        def status(state, detail):
+                            self._queue_status(generation, state, detail)
+
+                        play_local(self.config_data, quality, master_stop_event, playback.ptz,
+                                   playback.local_ptz_ready, status, local_frame, audio, playback.stats)
+                    except MonitorCancelled:
+                        return
+                    except (LocalError, LiveVideoError, MonitorCaptureError) as exc:
+                        if not master_stop_event.is_set():
+                            self._queue_status(generation, 'Error', str(exc))
+                    except Exception:
+                        # Some media-library exceptions contain the camera password.
+                        if not master_stop_event.is_set():
+                            self._queue_status(generation, 'Error', 'Unable to open the local stream')
+                    return
+                av = load_av()
                 reconnect_index = 0
                 while not master_stop_event.is_set():
                     reconnect_index += 1
-                    assembler = LiveXStreamHevcAssembler()
-                    hevc_chunk_count = 0
+                    video_received = False
+                    decode_failed = False
                     last_media_activity_at = 0.0
                     session_stop_event = playback.attempt_stop = threading.Event()
                     if master_stop_event.is_set():
                         return
 
+                    decoder = LiveVideoDecoder(av, session_stop_event, _on_frame, audio, playback.stats)
+
                     def _idle_watchdog(stop=session_stop_event) -> None:
                         while not stop.wait(0.25):
                             if last_media_activity_at > 0:
                                 idle_limit = self._session_idle_reconnect_seconds
-                                if recording is not None:
-                                    idle_limit = max(30.0, idle_limit * 8.0)
                                 if self._rendered_frame_count <= 0:
                                     idle_limit = max(idle_limit * 4.0, 8.0)
                                 if (time.time() - last_media_activity_at) >= idle_limit:
@@ -1781,50 +2065,35 @@ def _create_monitor_app(config: MonitorConfig):
                     )
                     watchdog_thread.start()
 
-                    def _on_data_frame_payload(payload: bytes, vekey1: str, stop=session_stop_event) -> bool:
-                        nonlocal hevc_chunk_count, last_media_activity_at
+                    def _on_data_frame_payload(payload: bytes, vekey1: str, stop=session_stop_event,
+                                               stream=decoder) -> bool:
+                        nonlocal video_received, last_media_activity_at, decode_failed
                         if master_stop_event.is_set() or stop.is_set() or generation != self._session_generation:
                             return False
-                        if vekey1:
-                            assembler.set_random_str(vekey1)
-                        hevc_bytes, audio_bytes = assembler.push_media_payload(payload)
-                        if audio_bytes and audio_player is not None:
-                            audio_player.write_g711(audio_bytes)
-                        saw_media_activity = bool(hevc_bytes)
-                        if saw_media_activity:
-                            playback.media_seen = True
-                            last_media_activity_at = time.time()
-                            if self._rendered_frame_count <= 0:
-                                self._queue_status(generation, 'Buffering', 'Receiving video')
-                            if decoder.write(hevc_bytes):
-                                last_media_activity_at = time.time()
-                                hevc_chunk_count += 1
-                                if self._rendered_frame_count <= 0:
-                                    self._queue_status(generation, 'Buffering', 'Decoding video')
-                                return True
+                        try:
+                            if not stream.feed(payload, vekey1):
+                                return False
+                        except (LiveVideoError, av.error.FFmpegError, ValueError, OSError):
+                            decode_failed = True
                             stop.set()
                             return False
-                        return False
+                        playback.media_seen = True
+                        video_received = True
+                        last_media_activity_at = time.time()
+                        if self._rendered_frame_count <= 0:
+                            self._queue_status(generation, 'Buffering', 'Decoding video')
+                        return True
 
                     capture = None
                     try:
-                        if recording is None:
-                            capture = run_monitor_live_stream(
-                                self.config_data,
-                                quality=quality,
-                                stop_event=session_stop_event,
-                                status_callback=lambda state, detail: self._queue_status(generation, state, detail),
-                                data_frame_callback=_on_data_frame_payload,
-                                ptz_queue=playback.ptz,
-                            )
-                        else:
-                            capture = run_recording_playback_stream(
-                                self.config_data,
-                                recording,
-                                stop_event=session_stop_event,
-                                status_callback=lambda state, detail: self._queue_status(generation, state, detail),
-                                data_frame_callback=_on_data_frame_payload,
-                            )
+                        capture = run_monitor_live_stream(
+                            self.config_data,
+                            quality=quality,
+                            stop_event=session_stop_event,
+                            status_callback=lambda state, detail: self._queue_status(generation, state, detail),
+                            data_frame_callback=_on_data_frame_payload,
+                            ptz_queue=playback.ptz,
+                        )
                     except MonitorCancelled:
                         if master_stop_event.is_set():
                             raise
@@ -1836,13 +2105,12 @@ def _create_monitor_app(config: MonitorConfig):
                             self._ui_queue.put(('capture', capture, generation))
                     if master_stop_event.is_set():
                         return
-                    if hevc_chunk_count > 0:
-                        if recording is not None:
-                            self._queue_status(generation, 'Idle', 'Recording playback finished')
-                            return
+                    if decode_failed:
+                        raise MonitorCaptureError('Could not decode the live video with PyAV.')
+                    if video_received:
                         continue
                     if capture is None:
-                        self._queue_status(generation, 'No video', 'Playback session ended before capture was produced' if recording is not None else 'Live session ended before capture was produced')
+                        self._queue_status(generation, 'No video', 'Live session ended before capture was produced')
                         return
                     failure_detail = describe_capture_failure(capture.result)
                     if failure_detail:
@@ -1850,7 +2118,7 @@ def _create_monitor_app(config: MonitorConfig):
                         return
                     second_status, second_data_frames = _summarize_second_probe(capture.result)
                     if second_data_frames <= 0:
-                        detail = 'No video in recording playback' if recording is not None else 'No video in live session'
+                        detail = 'No video in live session'
                         if second_status:
                             detail += f' ({second_status})'
                         if reconnect_index < self.config_data.attempts:
@@ -1860,7 +2128,7 @@ def _create_monitor_app(config: MonitorConfig):
                         return
             except MonitorCancelled:
                 self._queue_status(generation, 'Idle', 'Playback stopped')
-            except MonitorCaptureError as exc:
+            except (MonitorCaptureError, LiveVideoError) as exc:
                 message = str(exc)
                 if 'no_plain_handoff_data_frames' in message:
                     self._queue_status(generation, 'No video', 'Second handoff did not produce media frames')
@@ -1875,6 +2143,10 @@ def _create_monitor_app(config: MonitorConfig):
         def _prepare_display_image(self, pil_image):
             if self._video_layout == 'horizontal':
                 return _stacked_split_view(pil_image, self.Image)
+            if self._video_layout in ('upper', 'lower') and pil_image.height >= 2:
+                half = pil_image.height // 2
+                y = 0 if self._video_layout == 'upper' else pil_image.height - half
+                return pil_image.crop((0, y, pil_image.width, y + half))
             return pil_image
 
         def _show_display_image(self, display_source, *, hide_overlay: bool = True) -> None:
@@ -1892,21 +2164,14 @@ def _create_monitor_app(config: MonitorConfig):
                 self.overlay.place_forget()
 
         def _render_frame(self, pil_image) -> None:
+            if (self.config_data.connection_mode == 'local_ip' and not self._rendered_frame_count
+                    and self._video_layout == 'horizontal' and pil_image.width >= pil_image.height):
+                # A conventional landscape stream is already a single view.
+                self._video_layout = 'vertical'
             self._last_source_image = pil_image
             display_source = self._prepare_display_image(pil_image)
             self._rendered_frame_count += 1
-            if self._current_recording is not None and self._recording_playback_started_at <= 0:
-                self._recording_playback_started_at = time.monotonic()
             self._show_display_image(display_source)
-
-        def _recording_duration_elapsed(self) -> bool:
-            recording = self._current_recording
-            if recording is None or self._recording_playback_started_at <= 0:
-                return False
-            duration = max(int(recording.duration_seconds or 0), 0)
-            if duration <= 0:
-                return False
-            return (time.monotonic() - self._recording_playback_started_at) >= (duration + 0.75)
 
         def _finish_recording_playback(self) -> None:
             self._cancel_restart_timer()
@@ -1922,16 +2187,29 @@ def _create_monitor_app(config: MonitorConfig):
             if self._closing:
                 return
             try:
-                frames = self._playback.live_frames if self._current_recording is None else self._pending_frames
-                if frames and not self._playback.cancelled.is_set():
-                    frame = frames.popleft()
-                    if self._status != 'Live':
-                        self._set_state('Live', 'Streaming')
-                    self._render_frame(frame)
-                    self._update_clip_time()
-                    if self._recording_duration_elapsed():
+                playback = self._playback
+                if playback.cancelled.is_set():
+                    return
+                clip = playback.clip
+                if clip is not None:
+                    frame = clip.take_frame()
+                    if frame is not None and self._status not in {'Error', 'No video'}:
+                        playback.media_seen = True
+                        state = 'Paused' if clip.paused else 'Live'
+                        if self._status != state:
+                            self._set_state(state, 'Recording paused' if clip.paused else 'Playing recording')
+                        self._render_frame(frame)
+                    elif playback.clip_ended and self._drag_time is None and self._key_time is None:
                         self._finish_recording_playback()
                         return
+                    self._update_clip_time()
+                elif playback.live_frames:
+                    if self._status != 'Live':
+                        source = playback.local_source
+                        self._set_state('Live', f'Local IP · {source}' if source else 'Streaming')
+                    self._render_frame(playback.live_frames.popleft())
+                if self._stats_visible.get() and time.monotonic() >= self._next_stats:
+                    self._update_stats()
             finally:
                 if not self._closing:
                     self._playback_after_id = self.after(self._frame_interval_ms, self._playback_tick)
@@ -1956,17 +2234,9 @@ def _create_monitor_app(config: MonitorConfig):
                         if generation is not None and generation != self._session_generation:
                             continue
                         self._handle_service_status(str(payload), detail)
-                    elif kind == 'frame':
-                        if extra is not None and extra != self._session_generation:
-                            continue
-                        self._pending_frames.append(payload)
-                        frame_queue_limit = max(240, int(self.config_data.playback_fps * 60))
-                        # Bound memory as well as frame count now that HD keeps
-                        # the camera's full resolution.
-                        frame_bytes = payload.width * payload.height * len(payload.getbands())
-                        frame_queue_limit = min(frame_queue_limit, max(1, (64 * 1024 * 1024) // max(frame_bytes, 1)))
-                        while len(self._pending_frames) > frame_queue_limit:
-                            self._pending_frames.popleft()
+                    elif kind == 'recording_end':
+                        if extra == self._session_generation:
+                            self._playback.clip_ended = True
                     elif kind == 'capture':
                         if extra is not None and extra != self._session_generation:
                             continue
@@ -2001,25 +2271,10 @@ def _create_monitor_app(config: MonitorConfig):
                             continue
                         self._handle_messages_error(str(payload))
                     elif kind == 'download_progress':
-                        if extra != self._download_recording_key or not self._download_stop_event.is_set():
+                        if not self._download_stop_event.is_set():
                             self._set_recording_save_progress(*payload, key=extra)
                     elif kind in {'download_done', 'download_cancelled', 'download_error'}:
-                        if not self._worker_alive() and self._status == 'Idle':
-                            self._set_state('Idle', 'Ready to start')
-                        if kind == 'download_done':
-                            if payload.warning:
-                                self._set_recording_save_progress(
-                                    100, f'Saved: {payload.path}\n{payload.warning}', key=extra,
-                                    color=self.palette['warn'], active=False)
-                            else:
-                                self._set_recording_save_progress(100, f'Saved: {payload.path}', key=extra,
-                                                                   color=self.palette['accent'], active=False)
-                        elif kind == 'download_cancelled':
-                            self._set_recording_save_progress(0, 'Saving cancelled', key=extra,
-                                                               color=self.palette['muted'], active=False)
-                        else:
-                            self._set_recording_save_progress(0, f'Could not save recording: {payload}', key=extra,
-                                                               color=self.palette['danger'], active=False)
+                        self._finish_download(extra, kind, payload)
             except queue.Empty:
                 queue_drained = True
                 pass
@@ -2029,6 +2284,7 @@ def _create_monitor_app(config: MonitorConfig):
 
         def _on_close(self) -> None:
             self._closing = True
+            self._recordings_stop.set()
             self._download_stop_event.set()
             if self._wifi_dialog is not None and self._wifi_dialog.winfo_exists():
                 self._wifi_dialog.close()

@@ -133,7 +133,7 @@ class RecordingListTests(unittest.TestCase):
         route = {'AgentProtocol': {'Header': {'ErrorNum': '200'}, 'Body': {
             'AgentServerIp': 'relay.test', 'AgentServerPort': 6611, 'ProtocolMode': 'tcp'}}}
         login = dict(login_candidate(), communicate_key_raw=key)
-        with patch.object(service, '_connection_login_text', return_value=''), \
+        with patch.object(service, '_validate_connection', return_value=''), \
              patch.object(service, '_load_or_refresh_rps_tokens', return_value=('auth', {}, 'token', {})), \
              patch.object(service, '_agent_client_token', return_value='client'), \
              patch.object(service, '_cached_status_servers', return_value=[('test', '6510')]), \

@@ -3,10 +3,8 @@ from __future__ import annotations
 import json
 import multiprocessing
 import queue
-import shutil
 import socket
 import ssl
-import subprocess
 import sys
 import threading
 import time
@@ -21,7 +19,7 @@ from xmplayer.core.service import (
     _alarm_service_hosts,
     _cache_machine_id,
     _load_or_refresh_rps_tokens,
-    _connection_login_text,
+    _validate_connection,
     describe_capture_failure,
     fetch_device_recordings,
     fetch_monitor_messages,
@@ -297,6 +295,21 @@ def main() -> int:
     _emit(rows, root, f'python: {sys.executable}')
     _emit(rows, root, f'version: {sys.version.split()[0]}')
     _emit(rows, root, f'machine_id: {_cache_machine_id()}')
+    try:
+        cfg = load_monitor_config()
+        _emit(rows, root, _ok('config', str(cfg.config_path)))
+    except Exception as exc:
+        _emit(rows, root, _fail('config', str(exc)))
+        return _finish(rows, root)
+
+    login_issue = validate_connection_credentials(cfg)
+    _emit(rows, root, _fail('connection credentials', login_issue) if login_issue
+          else _ok('connection credentials', cfg.connection_mode))
+
+    if cfg.connection_mode == 'local_ip':
+        _emit(rows, root, _ok('local mode', 'Skipping cloud and external network diagnostics'))
+        return _finish(rows, root)
+
     proxies = urllib.request.getproxies()
     socks_proxy = str(os.environ.get('XMPLAYER_SOCKS5_PROXY') or os.environ.get('SOCKS5_PROXY') or '').strip()
     if socks_proxy:
@@ -316,17 +329,6 @@ def main() -> int:
     else:
         _emit(rows, root, _ok('system proxy', 'none'))
         _emit(rows, root, _public_ip_check(use_system_proxy=False))
-
-    try:
-        cfg = load_monitor_config()
-        _emit(rows, root, _ok('config', str(cfg.config_path)))
-    except Exception as exc:
-        _emit(rows, root, _fail('config', str(exc)))
-        return _finish(rows, root)
-
-    login_issue = validate_connection_credentials(cfg)
-    _emit(rows, root, _fail('connection credentials', login_issue) if login_issue
-          else _ok('connection credentials', cfg.connection_mode))
 
     try:
         import tkinter  # noqa: F401
@@ -349,17 +351,15 @@ def main() -> int:
     except Exception as exc:
         _emit(rows, root, _fail('pycryptodome', str(exc)))
 
-    ffmpeg = Path(cfg.ffmpeg_path)
-    ffmpeg_path = str(ffmpeg if ffmpeg.is_absolute() else (cfg.project_root / cfg.ffmpeg_path))
-    if Path(ffmpeg_path).exists() or shutil.which(cfg.ffmpeg_path):
-        try:
-            result = subprocess.run([ffmpeg_path, '-version'], capture_output=True, text=True, timeout=6)
-            first_line = (result.stdout or result.stderr).splitlines()[0] if (result.stdout or result.stderr) else ''
-            _emit(rows, root, _ok('ffmpeg', first_line))
-        except Exception as exc:
-            _emit(rows, root, _fail('ffmpeg', str(exc)))
-    else:
-        _emit(rows, root, _fail('ffmpeg', ffmpeg_path))
+    try:
+        import av
+
+        for codec in ('hevc', 'h264'):
+            av.Codec(codec, 'r')
+        av.Codec('aac', 'w')
+        _emit(rows, root, _ok('PyAV', f'{av.__version__} (HEVC/H.264 decoding, AAC encoding)'))
+    except Exception as exc:
+        _emit(rows, root, _fail('PyAV', str(exc)))
 
     _emit(rows, root, _tcp_check('pub-status.secu100.net', 7605))
     _emit(rows, root, _tcp_check('45.255.134.177', 6502))
@@ -374,12 +374,11 @@ def main() -> int:
         _emit(rows, root, _tcp_check(parsed.hostname or host, parsed.port or 6502))
 
     if not login_issue:
-        raw_text = _connection_login_text(cfg)
+        _validate_connection(cfg)
         try:
             _emit(rows, root, 'RUN  cloud token load/refresh...')
             authcode, auth_info, _admin_token, admin_info = _load_or_refresh_rps_tokens(
                 cfg,
-                raw_text=raw_text,
                 serial_number=cfg.device_id,
                 refresh_timeout=12,
                 runtime_mode=cfg.runtime_mode,

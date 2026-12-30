@@ -5,14 +5,16 @@ import os
 import socket
 import threading
 import time
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
-from ..config.loader import MonitorConfig, validate_cloud_login_file, validate_connection_credentials
+from ..config.loader import MonitorConfig, validate_connection_credentials
 from . import legacy_api, legacy_cli
 from .ams_regions import credential_identity
+from .local_ip import LocalConnection, LocalError
 
 StatusCallback = Callable[[str, str], None]
 
@@ -23,6 +25,10 @@ class MonitorCaptureError(RuntimeError):
 
 class MonitorCancelled(RuntimeError):
     pass
+
+
+class DownloadUnsupported(MonitorCaptureError):
+    """The camera refused a dedicated download. Playback may still work."""
 
 
 TOKEN_CACHE_MAX_AGE_SECONDS = 24 * 60 * 60
@@ -474,9 +480,7 @@ def _token_cache_path(config: MonitorConfig) -> Path:
 
 def _cloud_cache_identity(config: MonitorConfig) -> str:
     try:
-        login, password, _ = legacy_cli._resolve_cloud_login_password(
-            explicit_login='', explicit_password='', login_file=str(config.cloud_login_file),
-        )
+        login, password = config.account, config.account_password
         if not login or not password:
             return ''
         return credential_identity(login, password, legacy_cli.DEFAULT_ICSEE_APP_KEY,
@@ -559,7 +563,6 @@ def _save_token_cache(
 def _load_or_refresh_rps_tokens(
     config: MonitorConfig,
     *,
-    raw_text: str,
     serial_number: str,
     refresh_timeout: int,
     runtime_mode: str,
@@ -569,6 +572,8 @@ def _load_or_refresh_rps_tokens(
     stop_event: threading.Event | None = None,
 ) -> tuple[str, dict[str, Any], str, dict[str, Any]]:
     _raise_if_cancelled(stop_event)
+    if getattr(config, 'connection_mode', 'account') == 'local_ip':
+        raise MonitorCaptureError('Cloud services are unavailable in Local IP mode')
     if getattr(config, 'connection_mode', 'account') == 'cloud_id':
         from .cloud_id import CloudIdClient, CloudIdError
         _emit_progress(progress_callback, 'Cloud ID service codes request')
@@ -602,12 +607,11 @@ def _load_or_refresh_rps_tokens(
     _emit_progress(progress_callback, 'Cloud authcode request')
     _emit_status(status_callback, 'Connecting', 'Refreshing RPS authcode')
     authcode, authcode_refresh = legacy_cli._refresh_authcode_for_rps(
-        text=raw_text,
+        text='',
         serial_number=serial_number,
         timeout=refresh_timeout,
-        explicit_login='',
-        explicit_password='',
-        login_file=str(config.cloud_login_file),
+        explicit_login=config.account,
+        explicit_password=config.account_password,
         explicit_app_key=legacy_cli.DEFAULT_ICSEE_APP_KEY,
         refresh_mode=runtime_mode,
         ssl_verify=False,
@@ -621,12 +625,11 @@ def _load_or_refresh_rps_tokens(
     _emit_progress(progress_callback, 'Cloud AdminToken request')
     _emit_status(status_callback, 'Connecting', 'Refreshing AdminToken')
     admin_token, admin_token_refresh = legacy_cli._refresh_admin_token_for_rps(
-        text=raw_text,
+        text='',
         serial_number=serial_number,
         timeout=refresh_timeout,
-        explicit_login='',
-        explicit_password='',
-        login_file=str(config.cloud_login_file),
+        explicit_login=config.account,
+        explicit_password=config.account_password,
         explicit_app_key=legacy_cli.DEFAULT_ICSEE_APP_KEY,
         ssl_verify=False,
         explicit_ams_base=getattr(config, 'ams_base', ''),
@@ -1182,19 +1185,14 @@ def _fetch_alarm_storage_count(
 
 
 def discover_cloud_device_ids(config: MonitorConfig, *, timeout: int = 20) -> list[str]:
+    _validate_connection(config)
     if getattr(config, 'connection_mode', 'account') == 'cloud_id':
-        _connection_login_text(config)
         return [config.device_id]
-    login_issue = validate_cloud_login_file(config.cloud_login_file)
-    if login_issue:
-        raise MonitorCaptureError(login_issue)
-    raw_text = config.cloud_login_file.read_text(encoding='utf-8-sig', errors='ignore')
     extractor, session, _login_attempts, _app_attempts, _login_context = legacy_cli._login_cloud_session_for_rps(
-        text=raw_text,
+        text='',
         timeout=max(int(timeout), 12),
-        explicit_login='',
-        explicit_password='',
-        login_file=str(config.cloud_login_file),
+        explicit_login=config.account,
+        explicit_password=config.account_password,
         explicit_app_key=legacy_cli.DEFAULT_ICSEE_APP_KEY,
         ssl_verify=False,
         explicit_ams_base=getattr(config, 'ams_base', ''),
@@ -1219,16 +1217,12 @@ def discover_cloud_device_ids(config: MonitorConfig, *, timeout: int = 20) -> li
 def fetch_monitor_messages(config: MonitorConfig, *, limit: int = 30, timeout: int = 12) -> tuple[list[MonitorMessage], dict[str, Any]]:
     if getattr(config, 'connection_mode', 'account') == 'cloud_id':
         raise MonitorCaptureError('Cloud messages require app account sign-in')
-    login_issue = validate_cloud_login_file(config.cloud_login_file)
-    if login_issue:
-        raise MonitorCaptureError(login_issue)
-    raw_text = config.cloud_login_file.read_text(encoding='utf-8-sig', errors='ignore') if config.cloud_login_file.exists() else ''
+    _validate_connection(config)
     extractor, session, login_attempts, app_attempts, login_context = legacy_cli._login_cloud_session_for_rps(
-        text=raw_text,
+        text='',
         timeout=timeout,
-        explicit_login='',
-        explicit_password='',
-        login_file=str(config.cloud_login_file),
+        explicit_login=config.account,
+        explicit_password=config.account_password,
         explicit_app_key=legacy_cli.DEFAULT_ICSEE_APP_KEY,
         ssl_verify=False,
         explicit_ams_base=getattr(config, 'ams_base', ''),
@@ -1382,13 +1376,12 @@ def _summarize_live_result(result: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
-def _connection_login_text(config: MonitorConfig) -> str:
+def _validate_connection(config: MonitorConfig) -> None:
+    if getattr(config, 'connection_mode', 'account') == 'local_ip':
+        raise MonitorCaptureError('Cloud services are unavailable in Local IP mode')
     issue = validate_connection_credentials(config)
     if issue:
         raise MonitorCaptureError(issue)
-    if getattr(config, 'connection_mode', 'account') == 'cloud_id':
-        return ''
-    return config.cloud_login_file.read_text(encoding='utf-8-sig', errors='ignore')
 
 
 def _make_rps_chain(config: MonitorConfig, auth_info: dict[str, Any]) -> legacy_api.RpsLiveChain:
@@ -1575,23 +1568,23 @@ def _find_opfilequery_response(result: dict[str, Any]) -> tuple[dict[str, Any] |
     return None, meta
 
 
-def _opfilequery_payload(begin_time: str, end_time: str) -> str:
-    return json.dumps(
-        {
-            'Name': 'OPFileQuery',
-            'OPFileQuery': {
-                'BeginTime': begin_time,
-                'EndTime': end_time,
-                'Channel': 0,
-                'DriverTypeMask': '0x0000FFFF',
-                'StreamType': '0x00000000',
-                'Event': '*',
-                'Type': 'h264',
-            },
+def _file_query(begin_time: str, end_time: str) -> dict[str, Any]:
+    return {
+        'Name': 'OPFileQuery',
+        'OPFileQuery': {
+            'BeginTime': begin_time,
+            'EndTime': end_time,
+            'Channel': 0,
+            'DriverTypeMask': '0x0000FFFF',
+            'StreamType': '0x00000000',
+            'Event': '*',
+            'Type': 'h264',
         },
-        ensure_ascii=False,
-        separators=(',', ':'),
-    )
+    }
+
+
+def _opfilequery_payload(begin_time: str, end_time: str) -> str:
+    return json.dumps(_file_query(begin_time, end_time), ensure_ascii=False, separators=(',', ':'))
 
 
 def _build_opfilequery_followup(begin_time: str, end_time: str) -> dict[str, Any]:
@@ -1719,6 +1712,23 @@ def _query_device_recordings_page(
     return None, last_meta, None
 
 
+@contextmanager
+def _local_connection(config: MonitorConfig, stop_event: threading.Event | None):
+    stop = stop_event or threading.Event()
+    _raise_if_cancelled(stop)
+    try:
+        with LocalConnection(config, stop).open() as connection:
+            yield connection
+        _raise_if_cancelled(stop)
+    except (OSError, LocalError) as exc:
+        _raise_if_cancelled(stop)
+        if isinstance(exc, LocalError):
+            raise MonitorCaptureError(str(exc)) from None
+        if isinstance(exc, TimeoutError):
+            raise MonitorCaptureError('DVRIP request timed out. Check the camera and local network.') from None
+        raise MonitorCaptureError('DVRIP connection failed. Check the camera IP address and DVRIP port.') from None
+
+
 def fetch_device_recordings(
     config: MonitorConfig,
     *,
@@ -1728,27 +1738,10 @@ def fetch_device_recordings(
     stop_event: threading.Event | None = None,
 ) -> tuple[list[RecordingItem], dict[str, Any]]:
     _raise_if_cancelled(stop_event)
-    raw_text = _connection_login_text(config)
-    serial_number = config.device_id.strip()
-    if not serial_number:
-        raise MonitorCaptureError('device_id is empty')
-
     query_day = day or datetime.now()
     day_begin_dt = query_day.replace(hour=0, minute=0, second=0, microsecond=0)
     day_end_dt = query_day.replace(hour=23, minute=59, second=59, microsecond=0)
     end_time = day_end_dt.strftime('%Y-%m-%d %H:%M:%S')
-    authcode, authcode_refresh, admin_token, admin_token_refresh = _load_or_refresh_rps_tokens(
-        config,
-        raw_text=raw_text,
-        serial_number=serial_number,
-        refresh_timeout=max(int(timeout), 12),
-        runtime_mode=config.runtime_mode,
-        status_callback=None,
-    )
-    chain = _make_rps_chain(config, authcode_refresh)
-    controller_profile = config.controller_profile
-    cached_servers = _cached_status_servers(config, limit=2)
-    preferred_server: tuple[str, str] | None = None
     recordings_by_key: dict[tuple[str, str, str, int], RecordingItem] = {}
     pages: list[dict[str, Any]] = []
     page_begin_dt: datetime | None = day_begin_dt
@@ -1756,6 +1749,23 @@ def fetch_device_recordings(
     last_meta: dict[str, Any] = {}
     last_success_ret: Any = None
     partial_error = ''
+
+    def recording_list(auth_info=None, admin_info=None):
+        recordings = sorted(recordings_by_key.values(), key=lambda item: item.start_time, reverse=True)
+        meta = {
+            'begin_time': day_begin_dt.strftime('%Y-%m-%d %H:%M:%S'),
+            'end_time': end_time,
+            'authcode_source': auth_info.get('source') if isinstance(auth_info, dict) else '',
+            'admin_token_source': admin_info.get('source') if isinstance(admin_info, dict) else '',
+            'response_ret': last_success_ret,
+            'partial_error': partial_error,
+            'pages': pages,
+            'page_count': len(pages),
+            'total_count': len(recordings),
+        }
+        if last_meta:
+            meta['last_cmd_counts'] = last_meta.get('cmd_counts')
+        return recordings, meta
 
     def collect_page(response: dict[str, Any], *, continuation: bool = False) -> bool:
         nonlocal page_begin_dt, last_success_ret
@@ -1800,6 +1810,41 @@ def fetch_device_recordings(
             return None
         return _opfilequery_payload(page_begin_dt.strftime('%Y-%m-%d %H:%M:%S'), end_time)
 
+    if getattr(config, 'connection_mode', 'account') == 'local_ip':
+        try:
+            with _local_connection(config, stop_event) as camera:
+                while page_begin_dt is not None:
+                    begin = page_begin_dt.strftime('%Y-%m-%d %H:%M:%S')
+                    request = _file_query(begin, end_time)
+                    response = camera.request(1440, request, timeout)
+                    ret = str(response.get('Ret'))
+                    if ret == '119' and not response.get('OPFileQuery'):
+                        response['OPFileQuery'] = []
+                    elif ret not in {'0', '100'} or not isinstance(response.get('OPFileQuery'), list):
+                        raise MonitorCaptureError('Camera rejected the DVRIP recording list or returned invalid data.')
+                    collect_page(response)
+        except MonitorCaptureError as exc:
+            if not recordings_by_key:
+                raise
+            partial_error = str(exc)
+        return recording_list()
+
+    _validate_connection(config)
+    serial_number = config.device_id.strip()
+    if not serial_number:
+        raise MonitorCaptureError('device_id is empty')
+
+    authcode, authcode_refresh, admin_token, admin_token_refresh = _load_or_refresh_rps_tokens(
+        config,
+        serial_number=serial_number,
+        refresh_timeout=max(int(timeout), 12),
+        runtime_mode=config.runtime_mode,
+        status_callback=None,
+    )
+    chain = _make_rps_chain(config, authcode_refresh)
+    controller_profile = config.controller_profile
+    cached_servers = _cached_status_servers(config, limit=2)
+    preferred_server: tuple[str, str] | None = None
     while page_begin_dt is not None:
         _raise_if_cancelled(stop_event)
         page_index = len(pages)
@@ -1858,26 +1903,7 @@ def fetch_device_recordings(
         collect_page(response)
         pages[-1]['status_server_override'] = page_summary['status_server_override']
 
-    recordings = list(recordings_by_key.values())
-    recordings.sort(key=lambda item: item.start_time, reverse=True)
-    meta: dict[str, Any] = {}
-    meta.update(
-        {
-            'begin_time': day_begin_dt.strftime('%Y-%m-%d %H:%M:%S'),
-            'end_time': end_time,
-            'authcode_source': authcode_refresh.get('source') if isinstance(authcode_refresh, dict) else '',
-            'admin_token_source': admin_token_refresh.get('source') if isinstance(admin_token_refresh, dict) else '',
-            'response_ret': last_success_ret,
-            'partial_error': partial_error,
-            'pages': pages,
-            'page_count': len(pages),
-            'total_count': len(recordings),
-        }
-    )
-    if last_meta:
-        meta['last_cmd_counts'] = last_meta.get('cmd_counts')
-    return recordings, meta
-
+    return recording_list(authcode_refresh, admin_token_refresh)
 
 
 def _recording_end_time(item: RecordingItem) -> str:
@@ -1904,6 +1930,7 @@ def _build_opplayback_payload(
     session_id: str = '{{SESSION_ID}}',
     end_time_mode: str = 'day_end',
     vekey1: str = '',
+    download: bool = False,
 ) -> str:
     end_time = _recording_day_end_time(item) if end_time_mode == 'day_end' else _recording_end_time(item)
     parameter: dict[str, Any] = {
@@ -1917,6 +1944,11 @@ def _build_opplayback_payload(
         'IntelligentPlayBackEvent': 'ALL',
         'IntelligentPlayBackSpeed': 0,
     }
+    if download:
+        parameter = {'PlayMode': 'ByName' if item.file_name else 'ByTime',
+                     'FileName': item.file_name, 'StreamType': 0, 'Value': 0, 'TransMode': 'TCP'}
+        if not item.file_name or item.channel:
+            parameter['Channel'] = int(item.channel or 0)
     if action == 'Start' and vekey1:
         parameter['VEKEY1'] = vekey1
     payload = {
@@ -1944,8 +1976,10 @@ def _build_opplayback_followup(
     wait_for_response_ret: int | None = None,
     vekey1: str = '',
     end_time_mode: str = 'day_end',
+    download: bool = False,
 ) -> dict[str, Any]:
-    payload_text = _build_opplayback_payload(item, action=action, vekey1=vekey1, end_time_mode=end_time_mode)
+    payload_text = _build_opplayback_payload(item, action=action, vekey1=vekey1,
+                                            end_time_mode=end_time_mode, download=download)
     followup: dict[str, Any] = {
         'send_phase': send_phase,
         'msg_type': 0,
@@ -1976,9 +2010,43 @@ def run_recording_playback_stream(
     attempts: int | None = None,
     capture_seconds: float | None = None,
     fast_start: bool | None = None,
+    download: bool = False,
 ) -> CaptureArtifacts:
     _raise_if_cancelled(stop_event)
-    raw_text = _connection_login_text(config)
+    if getattr(config, 'connection_mode', 'account') == 'local_ip':
+        if not recording.start_time:
+            raise MonitorCaptureError('Missing recording start time')
+        _emit_status(status_callback, 'Connecting', 'Opening DVRIP recording')
+        received = False
+        with _local_connection(config, stop_event) as camera:
+            blocks = camera.recording(
+                recording.file_name, recording.start_time, _recording_end_time(recording),
+                recording.channel, capture_seconds or max(180, recording.duration_seconds * 3 + 120),
+            )
+            _emit_status(status_callback, 'Buffering', 'Waiting for recording video')
+            try:
+                with closing(blocks):
+                    for block in blocks:
+                        received = True
+                        if data_frame_callback is not None:
+                            # False can mean a partial frame. Cancellation uses stop_event.
+                            data_frame_callback(block, '')
+            except (LocalError, TimeoutError) as exc:
+                _raise_if_cancelled(stop_event)
+                if download and recording.file_name and not received:
+                    raise DownloadUnsupported('ByName download unavailable.') from exc
+                raise
+        if not received:
+            if download and recording.file_name:
+                raise DownloadUnsupported('No file download data.')
+            raise MonitorCaptureError('The camera sent no recording data over DVRIP.')
+        return CaptureArtifacts(
+            run_json_path=_disabled_log_path(config, 'recording_playback', 'recording'),
+            result={'status': 'ok', 'transport': 'dvrip', 'playback_data_seen': True,
+                    'recording_eof': camera.recording_eof},
+            quality='recording', attempt_count=1,
+        )
+    _validate_connection(config)
     serial_number = config.device_id.strip()
     if not serial_number:
         raise MonitorCaptureError('device_id is empty')
@@ -2000,7 +2068,6 @@ def run_recording_playback_stream(
 
     authcode, authcode_refresh, admin_token, admin_token_refresh = _load_or_refresh_rps_tokens(
         config,
-        raw_text=raw_text,
         serial_number=serial_number,
         refresh_timeout=refresh_timeout,
         runtime_mode=runtime_mode,
@@ -2022,29 +2089,29 @@ def run_recording_playback_stream(
             send_phase='post_login_playback_claim',
             delay_before=0.0,
             end_time_mode=PLAYBACK_END_TIME_MODE,
-        ),
-        _build_opplayback_followup(
-            recording,
-            action='SetIntelligentType',
-            cmd=0x058C,
-            msg_id=0x58,
-            send_phase='post_claim_playback_set_intelligent_type',
-            delay_before=0.05,
-            wait_for_response_cmd=0x0591,
-            wait_for_response_ret=100,
-            end_time_mode=PLAYBACK_END_TIME_MODE,
-        ),
-        _build_opplayback_followup(
-            recording,
-            action='Start',
-            cmd=0x058C,
-            msg_id=0x60,
-            send_phase='post_claim_playback_start',
-            delay_before=0.15,
-            vekey1='{{VEKEY1}}',
-            end_time_mode=PLAYBACK_END_TIME_MODE,
+            download=download,
         ),
     ]
+    if download:
+        playback_followups.append(_build_opplayback_followup(
+            recording, action='DownloadStart', cmd=0x058C, msg_id=0x58,
+            send_phase='post_claim_download_start', wait_for_response_cmd=0x0591,
+            end_time_mode=PLAYBACK_END_TIME_MODE, download=True,
+        ))
+    else:
+        playback_followups.extend([
+            _build_opplayback_followup(
+                recording, action='SetIntelligentType', cmd=0x058C, msg_id=0x58,
+                send_phase='post_claim_playback_set_intelligent_type', delay_before=0.05,
+                wait_for_response_cmd=0x0591, wait_for_response_ret=100,
+                end_time_mode=PLAYBACK_END_TIME_MODE,
+            ),
+            _build_opplayback_followup(
+                recording, action='Start', cmd=0x058C, msg_id=0x60,
+                send_phase='post_claim_playback_start', delay_before=0.15,
+                vekey1='{{VEKEY1}}', end_time_mode=PLAYBACK_END_TIME_MODE,
+            ),
+        ])
 
     best_result: dict[str, Any] | None = None
     all_results: list[dict[str, Any]] = []
@@ -2154,6 +2221,9 @@ def run_recording_playback_stream(
         result['controller_profile'] = controller_profile
         result['runtime_mode'] = runtime_mode
         result['playback_data_seen'] = playback_data_seen
+        result['recording_eof'] = bool((result.get('tcp_encrypted_probe') or {}).get('recording_eof'))
+        if download and (result.get('tcp_encrypted_probe') or {}).get('recording_rejected'):
+            raise DownloadUnsupported('The camera rejected the download request.')
         all_results.append(result)
         if best_result is None or _score_result(result) > _score_result(best_result):
             best_result = result
@@ -2195,7 +2265,7 @@ def run_monitor_capture(
     include_agent_response_metadata: bool = False,
 ) -> CaptureArtifacts:
     _raise_if_cancelled(stop_event)
-    raw_text = _connection_login_text(config)
+    _validate_connection(config)
     serial_number = config.device_id.strip()
     if not serial_number:
         raise MonitorCaptureError('device_id is empty')
@@ -2213,7 +2283,6 @@ def run_monitor_capture(
 
     authcode, authcode_refresh, admin_token, admin_token_refresh = _load_or_refresh_rps_tokens(
         config,
-        raw_text=raw_text,
         serial_number=serial_number,
         refresh_timeout=refresh_timeout,
         runtime_mode=runtime_mode,
@@ -2339,7 +2408,7 @@ def run_monitor_live_stream(
     attempts: int | None = None,
 ) -> CaptureArtifacts:
     _raise_if_cancelled(stop_event)
-    raw_text = _connection_login_text(config)
+    _validate_connection(config)
     serial_number = config.device_id.strip()
     if not serial_number:
         raise MonitorCaptureError('device_id is empty')
@@ -2358,7 +2427,6 @@ def run_monitor_live_stream(
 
     authcode, authcode_refresh, admin_token, admin_token_refresh = _load_or_refresh_rps_tokens(
         config,
-        raw_text=raw_text,
         serial_number=serial_number,
         refresh_timeout=refresh_timeout,
         runtime_mode=runtime_mode,

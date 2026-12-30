@@ -9,17 +9,20 @@ env/
 logs/
 screenshots/
 diagnostics.txt
+desktop_monitor.json
+desktop_monitor.json.tmp
+desktop_monitor.json.*.tmp
 desktop_monitor.local.json
+desktop_monitor.local.json.tmp
 
 login.txt
+login.txt.tmp
+login.txt.*.tmp
 xmplayer/config/token_cache.json
 xmplayer/config/ams_cache.json*
 xmplayer/config/relay_cache.json
 xmplayer/config/agent_client_uuid.txt
 xmplayer/logs/agent_client_uuid.txt
-
-ffmpeg/bin/
-ffmpeg/
 
 recordings/
 *.hevc

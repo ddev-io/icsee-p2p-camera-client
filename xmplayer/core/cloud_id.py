@@ -1,4 +1,4 @@
-"""Account-free Cloud ID discovery. No SDK, account token, or login.txt is used.
+"""Account-free Cloud ID discovery. No SDK or app account credentials are used.
 
 The native DevAuthQuery request was reconstructed from libFunSDK ARM code:
 DevAuthQuery @ A0EB2C, GetPlatHttpPtl @ A0F4B4, GetEncryptStr @ A23164.

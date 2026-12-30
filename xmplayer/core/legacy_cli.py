@@ -60,7 +60,7 @@ DEFAULT_6611_LOGIN_TYPE = "DVRIP-FutureHome"
 DEFAULT_6611_LOGIN_USER_AGENT = "Funv1.6.4f-And32-wR5qH796Ky8D03r"
 RPS_CHAIN_RUNTIME_BASELINE = "baseline_20260323"
 RPS_CHAIN_RUNTIME_EXPERIMENTAL = "experimental_current"
-DEFAULT_CLOUD_LOGIN_FILE = "login.txt"
+DEFAULT_CLOUD_LOGIN_FILE = "desktop_monitor.json"
 DEFAULT_ICSEE_APP_KEY = "6475da8c43534b8a8c2813e362dda1cb"
 DEFAULT_ICSEE_UUID = "xmeye"
 DEFAULT_ICSEE_VENDOR = "General"
@@ -177,27 +177,8 @@ def _resolve_cloud_login_password(
             "path": str(path),
             "reason": "login_file_missing",
         }
-    raw = path.read_text(encoding="utf-8", errors="ignore")
-    params = parse_login_params(raw)
-    login = str(
-        params.get("login")
-        or params.get("account")
-        or params.get("userName")
-        or params.get("username")
-        or params.get("email")
-        or ""
-    ).strip()
-    password = str(
-        params.get("password")
-        or params.get("passwd")
-        or params.get("pwd")
-        or ""
-    )
-    if not login or not password:
-        lines = [line.strip() for line in raw.splitlines() if line.strip()]
-        if len(lines) >= 2:
-            login = login or lines[0]
-            password = password or lines[1]
+    from ..config.settings import account_credentials, read_settings
+    login, password = account_credentials(read_settings(path))
     if login and password:
         return login, password, {
             "source": "login_file",
@@ -682,7 +663,7 @@ def _login_cloud_session_for_rps(
     bootstrap_app_attempts: list[Any] = []
     bootstrap_context: dict[str, Any] = {}
     if not (login and password):
-        raise RuntimeError("login.txt credentials are required for the self-contained RPS cloud login path")
+        raise RuntimeError("Account credentials are required in desktop_monitor.json")
     extractor, preauth_session, bootstrap_login_attempts, bootstrap_app_attempts, bootstrap_context = _bootstrap_ams_preauth_context(
         text=text,
         timeout=timeout,
@@ -2253,8 +2234,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=RPS_CHAIN_RUNTIME_BASELINE,
         choices=[RPS_CHAIN_RUNTIME_BASELINE, RPS_CHAIN_RUNTIME_EXPERIMENTAL],
     )
-    first_6611.add_argument("--cloud-login", help="Cloud account login/email; if omitted, login.txt is used")
-    first_6611.add_argument("--cloud-password", help="Cloud account password; if omitted, login.txt is used")
+    first_6611.add_argument("--cloud-login", help="Cloud account login/email; if omitted, desktop_monitor.json is used")
+    first_6611.add_argument("--cloud-password", help="Cloud account password; if omitted, desktop_monitor.json is used")
     first_6611.add_argument("--cloud-login-file", default=DEFAULT_CLOUD_LOGIN_FILE)
     first_6611.add_argument("--access-token", help="Optional override, mostly for diagnostics")
     first_6611.add_argument("--app-key", help="Optional app_key override")
@@ -2329,12 +2310,12 @@ def build_parser() -> argparse.ArgumentParser:
     rps_chain.add_argument("--no-admin-token-refresh", action="store_true", help="Skip automatic JVSS refresh and use cached AdminToken only")
     rps_chain.add_argument("--token-username", help="Override decoded TOKEN-mode UserName for DVRIP-FutureHome")
     rps_chain.add_argument("--login-user-agent", default=DEFAULT_6611_LOGIN_USER_AGENT)
-    rps_chain.add_argument("--cloud-login", help="Cloud account login/email; if omitted, login.txt is used when present")
-    rps_chain.add_argument("--cloud-password", help="Cloud account password; if omitted, login.txt is used when present")
+    rps_chain.add_argument("--cloud-login", help="Cloud account login/email; if omitted, desktop_monitor.json is used when present")
+    rps_chain.add_argument("--cloud-password", help="Cloud account password; if omitted, desktop_monitor.json is used when present")
     rps_chain.add_argument(
         "--cloud-login-file",
         default=DEFAULT_CLOUD_LOGIN_FILE,
-        help="Path to cloud login file (default: login.txt, first two non-empty lines: login/password)",
+        help="Path to the JSON account settings (default: desktop_monitor.json)",
     )
     rps_chain.add_argument("--communicate-key", help="Override raw 16-byte CommunicateKey seed")
     rps_chain.add_argument("--transport-key", help="Override outer AES key for cmd=0x03e8")

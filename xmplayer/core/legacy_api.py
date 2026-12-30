@@ -4510,6 +4510,15 @@ class AgentTcpEncryptedClaimProbe:
             frames: list[TcpFrame] = []
             sent_followups: list[dict[str, Any]] = []
             initial_followup_frames = [dict(item) for item in (followup_frames or [])]
+            recording_session = any(item.get("send_phase") == "post_login_playback_claim"
+                                    for item in initial_followup_frames)
+            downloading = any(item.get("send_phase") == "post_claim_download_start"
+                              for item in initial_followup_frames)
+            download_stop = None
+            recording_eof = False
+            recording_rejected = False
+            omitted_media = Counter()
+            recording_bytes = 0
             stop_after_response_cmds = {
                 int(item.get("stop_after_response_cmd") or 0)
                 for item in initial_followup_frames
@@ -4565,6 +4574,7 @@ class AgentTcpEncryptedClaimProbe:
             second_success_replay_state = "init"
             second_success_replay_seen_at = 0.0
             saw_data_frame = False
+            saw_playback_data = False
             plain_handoff_started = False
             plain_handoff_pending = False
             plain_handoff_thread: threading.Thread | None = None
@@ -4973,9 +4983,9 @@ class AgentTcpEncryptedClaimProbe:
                 controller_keepalive_next_at = now + controller_keepalive_interval
                 end_time = max(end_time, controller_keepalive_next_at + controller_keepalive_grace)
 
-            def _send_followup_dict(followup: dict[str, Any], *, releasing_ptz: bool = False) -> bool:
-                nonlocal followup_send_error
-                if not releasing_ptz and stop_event is not None and stop_event.is_set():
+            def _send_followup_dict(followup: dict[str, Any], *, cleanup: bool = False) -> bool:
+                nonlocal followup_send_error, download_stop
+                if not cleanup and stop_event is not None and stop_event.is_set():
                     return False
                 followup_cipher, sent_summary = _prepare_followup_send(followup)
                 _emit_progress(f"TCP request {_tcp_progress_payload(sent_summary)}")
@@ -4989,6 +4999,13 @@ class AgentTcpEncryptedClaimProbe:
                     return False
                 _emit_progress(f"TCP request sent {_tcp_progress_payload(sent_summary)}")
                 sent_followups.append(sent_summary)
+                if followup.get("send_phase") == "post_claim_download_start":
+                    # Preserve the negotiated session and actual ByName/ByTime parameters.
+                    message = json.loads(followup["plain_payload_text"])
+                    message["OPPlayBack"]["Action"] = "DownloadStop"
+                    plain = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+                    download_stop = dict(followup, send_phase="download_stop", plain_payload_text=plain,
+                                         payload_bytes=plain.encode("utf-8") + b"\x00")
                 _note_controller_keepalive_sent(followup)
                 return True
 
@@ -5044,7 +5061,7 @@ class AgentTcpEncryptedClaimProbe:
                             ptz.release()
                         return preset != -1
                     dynamic_followups_enqueued += 1
-                    if not _send_followup_dict(followup, releasing_ptz=preset == -1):
+                    if not _send_followup_dict(followup, cleanup=preset == -1):
                         return False
                     dynamic_followups_sent += 1
                     active_direction = target if preset == 65535 else ""
@@ -5464,7 +5481,7 @@ class AgentTcpEncryptedClaimProbe:
                 handoff_result_bundle["plain_handoff_probe"] = best_handoff_probe
                 return handoff_result_bundle
 
-            def _recv_control_chunk() -> bytes:
+            def _recv_control_chunk() -> bytes | None:
                 nonlocal followup_next_due_at
                 if media_claim_accepted is not None and followup_frames and followup_frames[0].get("start_on_media_claim"):
                     # The media acknowledgement arrives on a different socket.
@@ -5487,7 +5504,12 @@ class AgentTcpEncryptedClaimProbe:
                     # Bound only the wait for incoming data, not sendall().
                     if not select.select([sock], [], [], 0.015)[0]:
                         return b""
-                return sock.recv(8192)
+                chunk = sock.recv(8192)
+                # Only a real socket EOF ends playback. The scheduling paths
+                # above also return empty bytes while waiting for a followup.
+                if not chunk and saw_playback_data:
+                    return None
+                return chunk
 
             def _request_next_file_page(summary: dict[str, Any]) -> bool:
                 if next_file_query is None or (stop_event is not None and stop_event.is_set()):
@@ -5507,7 +5529,10 @@ class AgentTcpEncryptedClaimProbe:
                 return _send_followup_dict(query)
 
             end_time = time.time() + max(0.5, capture_seconds)
+            first_data_deadline = time.monotonic() + 20
             while time.time() < end_time and len(frames) < max_frames and not (stop_event is not None and stop_event.is_set()):
+                if downloading and not saw_playback_data and time.monotonic() >= first_data_deadline:
+                    break
                 if ptz is not None and current_dataenc_key and (active_direction or _dynamic_followups_ready()):
                     if not _sync_ptz(ptz.held_direction()):
                         break
@@ -5516,8 +5541,8 @@ class AgentTcpEncryptedClaimProbe:
                     break
                 try:
                     chunk = _recv_control_chunk()
-                    if next_file_query is not None and not chunk:
-                        break  # EOF while listing files. Resume on a new connection.
+                    if chunk is None or (next_file_query is not None and not chunk):
+                        break
                 except socket.timeout:
                     chunk = b""
                 except (ConnectionAbortedError, ConnectionResetError, OSError) as exc:
@@ -5528,22 +5553,39 @@ class AgentTcpEncryptedClaimProbe:
                 if not chunk:
                     pass
                 else:
-                    received.extend(chunk)
+                    if not recording_session:
+                        received.extend(chunk)
+                    else:
+                        recording_bytes += len(chunk)
                     decoded_chunk = rx_cipher.apply(chunk) if rx_cipher else chunk
-                    decoded_stream.extend(decoded_chunk)
+                    if not recording_session:
+                        decoded_stream.extend(decoded_chunk)
                     buffer += decoded_chunk
                     parsed_frames, buffer = _parse_tcp_frames(buffer)
                     if parsed_frames:
-                        frames.extend(parsed_frames)
+                        if not recording_session:
+                            frames.extend(parsed_frames)
                         for parsed_frame in parsed_frames:
-                            if parsed_frame.msg_type == 1 or parsed_frame.cmd == 0x058E:
+                            recording_data = parsed_frame.cmd == 0x058E or (
+                                recording_session and parsed_frame.cmd == 0x0592)
+                            # Do not keep full copies of a file in diagnostic buffers.
+                            if recording_session and (recording_data or parsed_frame.msg_type == 1):
+                                omitted_media[f"0x{parsed_frame.cmd:04x}"] += 1
+                            elif recording_session:
+                                frames.append(parsed_frame)
+                            if recording_session and parsed_frame.cmd == 0x058F:
+                                recording_eof = True
+                                break
+                            if parsed_frame.msg_type == 1 or recording_data:
+                                if recording_session and parsed_frame.payload:
+                                    saw_playback_data = True
                                 if not saw_data_frame:
                                     _emit_progress(
                                         f"TCP media response first packet cmd=0x{int(parsed_frame.cmd):04x} "
                                         f"bytes={len(parsed_frame.payload)}"
                                     )
                                 saw_data_frame = True
-                                if plain_handoff_data_frame_callback is not None:
+                                if plain_handoff_data_frame_callback is not None and parsed_frame.payload:
                                     try:
                                         plain_handoff_data_frame_callback(
                                             bytes(parsed_frame.payload),
@@ -5554,6 +5596,12 @@ class AgentTcpEncryptedClaimProbe:
                                         end_time = time.time()
                                         if stop_event is not None:
                                             stop_event.set()
+                                        break
+                                # Byte 13 of the NetIP header marks the final block.
+                                # Deliver its payload before signalling completion.
+                                if recording_session and recording_data and parsed_frame.unk >> 8 == 1:
+                                    recording_eof = True
+                                    break
                                 continue
                             progress_summary = _summarize_tcp_frame(
                                 parsed_frame,
@@ -5562,6 +5610,11 @@ class AgentTcpEncryptedClaimProbe:
                             )
                             _emit_progress(f"TCP response {_tcp_progress_payload(progress_summary)}")
                             _note_wait_response(parsed_frame)
+                            if downloading and parsed_frame.cmd in (0x0591, 0x058D):
+                                ret = _intish(_frame_json_payload(progress_summary).get("Ret"), None)
+                                if ret is not None and ret not in (0, 100):
+                                    recording_rejected = True
+                                    break
                             if next_file_query is not None and parsed_frame.cmd == 0x05A1:
                                 if not _request_next_file_page(progress_summary):
                                     end_time = time.time()
@@ -5867,6 +5920,8 @@ class AgentTcpEncryptedClaimProbe:
                                     if runtime_session_id:
                                         runtime_session_id_live = runtime_session_id
                                     login_success_seen_at = time.time()
+                if recording_eof or recording_rejected:
+                    break
                 if (
                     plain_handoff_pending
                     and not plain_handoff_started
@@ -6080,6 +6135,12 @@ class AgentTcpEncryptedClaimProbe:
                     response_gated_followups_release_pending = False
 
             # Stop before waiting for media shutdown, even on user cancellation.
+            if download_stop is not None and not followup_send_error:
+                download_stop["msg_id"] = sent_followups[-1]["msg_id"] + 8
+                _send_followup_dict(download_stop, cleanup=True)
+            if recording_session:
+                result["recording_eof"] = recording_eof
+                result["recording_rejected"] = recording_rejected
             if active_direction and not followup_send_error:
                 _sync_ptz("")
             if plain_handoff_thread is not None:
@@ -6153,6 +6214,8 @@ class AgentTcpEncryptedClaimProbe:
                 if second_success_replay_seen_at > 0:
                     result["claim"]["second_success_replay_seen_at"] = second_success_replay_seen_at
             cmd_counts = Counter(f"0x{frame_item.cmd:04x}" for frame_item in frames)
+            cmd_counts.update(omitted_media)
+            streamed = sum(omitted_media.values())
             claim_response = next((item for item in frames if item.msg_type == 0 and item.cmd == (cmd + 1)), None)
             claim_response_summary: dict[str, Any] = {}
             if claim_response is not None:
@@ -6187,15 +6250,15 @@ class AgentTcpEncryptedClaimProbe:
                     data_frame_summaries.append(frame_summary)
 
             result["frames"] = {
-                "total": len(frames),
+                "total": len(frames) + streamed,
                 "control": len([f for f in frames if f.msg_type == 0]),
-                "data": len([f for f in frames if f.msg_type == 1]),
+                "data": len([f for f in frames if f.msg_type == 1]) + streamed,
                 "cmd_counts": dict(sorted(cmd_counts.items())),
                 "first_frames": frame_summaries,
                 "control_frames": control_frame_summaries,
                 "data_frames": data_frame_summaries[:MEDIA_FRAME_SUMMARY_LIMIT],
-                "raw_total_bytes": len(received),
-                "decoded_total_bytes": len(decoded_stream),
+                "raw_total_bytes": len(received) + recording_bytes,
+                "decoded_total_bytes": len(decoded_stream) + recording_bytes,
                 "decoded_head_hex": bytes(decoded_stream[:128]).hex(),
                 "decoded_tail_hex": bytes(decoded_stream[-128:]).hex(),
             }

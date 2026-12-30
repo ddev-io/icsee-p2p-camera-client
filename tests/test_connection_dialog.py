@@ -23,7 +23,7 @@ class ConnectionDialogTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         root = Path(self.temp.name)
         self.path = root / 'desktop_monitor.json'
-        self.path.write_text(json.dumps({'cloud_login_file': str(root / 'missing-login.txt'),
+        self.path.write_text(json.dumps({'account': '', 'account_password': '',
                                         'paths': {'screenshots_dir': str(root / 'screens')}}))
         self.config = load_monitor_config(self.path)
         self.dialog = ConnectionDialog(self.root, self.config)
@@ -55,7 +55,7 @@ class ConnectionDialogTests(unittest.TestCase):
         saved = load_monitor_config(self.dialog.saved_path)
         self.assertEqual(saved.connection_mode, 'cloud_id')
         self.assertEqual(saved.device_password, '')
-        self.assertFalse(self.config.cloud_login_file.exists())
+        self.assertFalse((self.path.parent / 'login.txt').exists())
 
     def test_invalid_cloud_id_keeps_dialog_open_and_shows_error(self):
         self.dialog.mode_var.set('cloud_id')
@@ -67,7 +67,9 @@ class ConnectionDialogTests(unittest.TestCase):
         self.assertTrue(self.dialog.winfo_exists())
 
     def test_cancel_does_not_write_configuration(self):
+        original = self.path.read_bytes()
         self.dialog.destroy()
+        self.assertEqual(self.path.read_bytes(), original)
         self.assertFalse((self.path.parent / 'desktop_monitor.local.json').exists())
 
 

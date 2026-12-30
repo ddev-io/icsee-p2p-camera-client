@@ -62,6 +62,9 @@ def _draw_icon(name: str, color: str, size: int) -> Image.Image:
             draw.polygon(points(9, 6.5, 17.5, 12, 9, 17.5), fill=(0, 0, 0, 0))
         else:
             draw.rounded_rectangle(points(8, 8, 16, 16), scale, fill=(0, 0, 0, 0))
+    elif name == 'pause':
+        for x in (5, 14):
+            draw.rounded_rectangle(points(x, 3, x+5, 21), scale, fill=color)
     elif name == 'play':
         draw.polygon(points(6, 3, 21, 12, 6, 21), fill=color)
     elif name == 'calendar':
@@ -84,12 +87,15 @@ def _draw_icon(name: str, color: str, size: int) -> Image.Image:
         for x in (a, 24-a):
             for y in (a, 24-a):
                 line(b if x == a else 24-b, y, x, y, x, b if y == a else 24-b)
-    elif name in ('horizontal', 'vertical'):
+    elif name in ('horizontal', 'vertical', 'upper', 'lower'):
         box(1, 4, 23, 20)
         if name == 'horizontal':
             line(12, 5, 12, 19)
         else:
             line(2, 12, 22, 12)
+            if name in ('upper', 'lower'):
+                y = 7 if name == 'upper' else 14
+                draw.rectangle(points(4, y, 20, y+3), fill=color)
     elif name == 'ptz':
         draw.ellipse(points(4, 4, 20, 20), outline=color, width=stroke)
         for x in (1, 23):
@@ -169,6 +175,33 @@ class Controls:
 
     def px(self, n):
         return round(n * self.scale)
+
+    def seek_bar(self, width, total, elapsed, start, end, preview):
+        # Supersample only the narrow strip occupied by the thumb. All layers
+        # share a centerline, including at fractional Windows display scales.
+        scale = 4
+        pad = self.px(7)
+        span = max(1, width - 2 * pad)
+        thickness = self.px(4)
+        height = 2 * pad + thickness % 2
+        image = Image.new('RGB', (width * scale, height * scale), self.colors['panel'])
+        draw = ImageDraw.Draw(image)
+        y = image.height // 2
+        radius = thickness * scale // 2
+
+        def point(seconds):
+            return round(scale * (pad + span * min(1, max(0, seconds / total))))
+
+        for a, b, color in ((0, total, 'border'), (start, end, 'muted'), (0, elapsed, 'highlight')):
+            left, right = point(a), point(b)
+            if right > left:
+                # Pillow includes both end pixels in the bounding box.
+                draw.rounded_rectangle((left - radius, y - radius, right + radius - 1, y + radius - 1),
+                                       radius=radius, fill=self.colors[color])
+        x, r = point(elapsed), self.px(6 if preview else 5) * scale
+        draw.ellipse((x - r, y - r, x + r - 1, y + r - 1), fill=self.colors['highlight'])
+        strip = image.resize((width, height), Image.Resampling.BOX)
+        return ImageTk.PhotoImage(strip, master=self.root)
 
     def icon(self, name, tone='text', size=18):
         key = name, tone, size

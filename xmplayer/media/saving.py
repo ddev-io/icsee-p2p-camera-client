@@ -1,14 +1,12 @@
 """Save message originals and camera recordings without resizing video."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import timedelta
-from fractions import Fraction
+from array import array
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
 import re
-import shutil
-import subprocess
 import tempfile
 import threading
 import time
@@ -17,6 +15,8 @@ from typing import Callable
 from ..config.loader import MonitorConfig
 from ..core import service
 from .live_hevc import LiveXStreamHevcAssembler
+from .recording_mp4 import MP4Writer, buffered_mp4
+from .recording_time import RecordingClock
 
 
 class SaveError(RuntimeError):
@@ -59,74 +59,76 @@ class SavedRecording:
     warning: str = ''
 
 
-def _bitstream_frame_rate(ffmpeg_path: str, video_path: Path, codec: str,
-                         stop_event: threading.Event) -> Fraction | None:
-    """Read optional VUI/VPS timing without requiring a separate ffprobe binary."""
-    command = [ffmpeg_path, '-nostdin', '-hide_banner', '-loglevel', 'info',
-               '-f', codec, '-i', str(video_path), '-map', '0:v:0', '-c:v', 'copy',
-               '-bsf:v', 'trace_headers', '-frames:v', '1', '-f', 'null', '-']
-    with tempfile.TemporaryFile() as log:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=log, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        deadline = time.monotonic() + 15
-        try:
-            while process.poll() is None:
-                if stop_event.wait(0.2):
-                    raise service.MonitorCancelled('Saving cancelled')
-                if time.monotonic() >= deadline:
-                    return None
-            if process.returncode != 0:
-                return None  # Some FFmpeg builds do not include trace_headers.
-            log.seek(0)
-            text = log.read(2 * 1024 * 1024).decode('utf-8', errors='replace')
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=5)
-    values = {name: int(value) for name, value in re.findall(
-        r'\b(vps_num_units_in_tick|vps_time_scale|vui_num_units_in_tick|vui_time_scale|'
-        r'num_units_in_tick|time_scale)\s+[^=\r\n]*=\s*(\d+)', text)}
-    # FFmpeg's HEVC decoder prefers VPS timing, then VUI timing. H.264 timing
-    # counts field intervals, so its frame denominator has an additional two.
-    prefixes = ('vps_', 'vui_') if codec == 'hevc' else ('',)
-    for prefix in prefixes:
-        ticks = values.get(prefix + 'num_units_in_tick', 0)
-        scale = values.get(prefix + 'time_scale', 0)
-        if ticks and scale:
-            rate = Fraction(scale, ticks * (2 if codec == 'h264' else 1))
-            if 1 <= rate <= 240:
-                return rate
-    return None
+def _verified_time_warning(duration: float, first: float, end_gap: float,
+                           video_duration: float | None) -> str:
+    """Only for a named file with both a matching size and a final packet."""
+    # Directory timestamps have whole-second precision. Require independent
+    # agreement from the MP4 track before tolerating a fractional shortfall.
+    if (abs(first) < 1 and end_gap < 1 and video_duration is not None
+            and abs(duration - video_duration) < 1):
+        return ''
+    details = ['File size verified.']
+    if abs(first) >= 1:
+        direction = 'late' if first > 0 else 'early'
+        details.append(f'First timestamp is {abs(first):.2f} s {direction}.')
+    if end_gap > 0:
+        details.append(f'Video timestamps end {end_gap:.2f} s early.')
+    if video_duration is not None:
+        details.append(f'MP4 video {video_duration:.2f} s, listed {duration:g} s.')
+    return ' '.join(details)
 
 
 def save_recording(config: MonitorConfig, recording: service.RecordingItem, destination: Path,
                    *, stop_event: threading.Event,
                    progress: Callable[[float | None, str], None]) -> SavedRecording:
-    """Receive the selected time range and remux it to MP4, keeping video intact."""
+    """Prefer a complete file download. Never append a retry to a partial MP4."""
     if destination.suffix.lower() != '.mp4':
         raise SaveError('Choose an MP4 filename.')
-    if not shutil.which(config.ffmpeg_path):
-        raise SaveError('FFmpeg is required to save recordings as MP4. Check ffmpeg_path.')
+    service._raise_if_cancelled(stop_event)
+    try:
+        import av
+    except (ImportError, OSError):
+        raise SaveError('Saving requires PyAV. Install the packages in requirements.txt.') from None
+    try:
+        return _save_attempt(config, recording, destination, stop_event, progress, download=True)
+    except service.DownloadUnsupported:
+        service._raise_if_cancelled(stop_event)
+        progress(None, 'File download unavailable. Retrying by recording time...')
+        return _save_attempt(config, replace(recording, file_name=''), destination,
+                             stop_event, progress, download=False)
+
+
+def _save_attempt(config: MonitorConfig, recording: service.RecordingItem, destination: Path,
+                  stop_event: threading.Event, progress: Callable[[float | None, str], None],
+                  *, download: bool) -> SavedRecording:
+    by_name = download and bool(recording.file_name)
     start = service._parse_recording_time(recording.start_time)
     end = service._parse_recording_time(service._recording_end_time(recording))
     if start is None or end is None or end <= start:
         raise SaveError('The camera did not provide a valid recording time range.')
     duration = (end - start).total_seconds()
     assembler = LiveXStreamHevcAssembler(track_timestamps=True)
+    clock = RecordingClock(start, 0, duration, config.playback_fps)
+    times = array('q')
     transport_stop = threading.Event()
     watchdog_stop = threading.Event()
     deadline = time.monotonic() + max(180.0, duration * 3 + 120)
     last_media_at = 0.0
+    first_packet_at = 0.0
     covered_at = 0.0
     video_bytes = 0
     received_bytes = 0
-    # OPFileQuery FileLength is a size hint in KB. ByTime playback can differ
-    # from the on-disk file, so byte progress is approximate, never an EOF test.
+    # FileLength counts KiB of the original XStream, including its headers.
+    # The ByTime response can be a different size even for a complete clip.
     expected_bytes = max(int(recording.file_length or 0), 0) * 1024
     last_progress_at = 0.0
     callback_error: Exception | None = None
     timeout_reason = ''
     deadline_reached = False
+    eof = False
+    direct = None
+    video_duration = None
+    has_audio = False
 
     def watchdog() -> None:
         nonlocal timeout_reason, deadline_reached
@@ -135,7 +137,15 @@ def save_recording(config: MonitorConfig, recording: service.RecordingItem, dest
             if stop_event.is_set():
                 transport_stop.set()
                 return
-            if covered_at and now - covered_at >= 1:
+            if first_packet_at and not video_bytes and now - first_packet_at >= 15:
+                transport_stop.set()
+                return
+            if not download and covered_at and now - covered_at >= 1:
+                transport_stop.set()
+                return
+            if download and last_media_at and now - last_media_at >= 4 and (
+                    covered_at or (by_name and expected_bytes and received_bytes + 1023 >= expected_bytes)):
+                # Compatibility with devices that omit their final flag.
                 transport_stop.set()
                 return
             if now >= deadline:
@@ -153,29 +163,70 @@ def save_recording(config: MonitorConfig, recording: service.RecordingItem, dest
         video_path = folder_path / 'video.bin'
         audio_path = folder_path / 'audio.alaw'
         output_path = folder_path / 'recording.mp4'
-        with video_path.open('wb') as video_file, audio_path.open('wb') as audio_file:
+        with ExitStack() as stack:
+            video_file = audio_file = None
+            leading_audio = bytearray()
+
+            def save_unit(video, sound, keyframe):
+                nonlocal direct, video_file, audio_file, video_bytes, has_audio
+                if not video:
+                    if not video_bytes:
+                        if len(leading_audio) < 8000:
+                            leading_audio.extend(sound)
+                    elif direct is not None:
+                        direct.sound(sound)
+                    else:
+                        audio_file.write(sound)
+                    has_audio |= bool(sound)
+                    return
+                pts = round(clock.advance(assembler) * 1_000_000)
+                if not video_bytes:
+                    if download and keyframe and (assembler.frame_rate or assembler.explicit_time):
+                        try:
+                            direct = MP4Writer.from_keyframe(output_path, assembler.video_codec, video)
+                        except (ImportError, ValueError, RuntimeError, IndexError, OSError, TypeError, AttributeError):
+                            # The same first frame is still available for the buffered path.
+                            direct = None
+                    if direct is not None:
+                        stack.callback(direct.discard)
+                        if leading_audio:
+                            direct.sound(bytes(leading_audio))
+                    else:
+                        video_file = stack.enter_context(video_path.open('wb'))
+                        audio_file = stack.enter_context(audio_path.open('wb'))
+                        audio_file.write(leading_audio)
+                    leading_audio.clear()
+                if direct is not None:
+                    if direct.codec != assembler.video_codec:
+                        raise SaveError('Video codec changed during download.')
+                    direct.picture(video, pts, keyframe)
+                else:
+                    video_file.write(video)
+                    times.append(pts)
+                video_bytes += len(video)
+
             def receive(payload: bytes, key: str) -> bool:
-                nonlocal last_media_at, covered_at, video_bytes, received_bytes, last_progress_at, callback_error
+                nonlocal first_packet_at, last_media_at, covered_at, received_bytes, last_progress_at, callback_error
                 if stop_event.is_set() or transport_stop.is_set():
                     return False
                 try:
+                    if not first_packet_at:
+                        first_packet_at = time.monotonic()
                     received_bytes += len(payload)
                     if key:
                         assembler.set_random_str(key)
-                    video, audio = assembler.push_media_payload(payload)
-                    if video:
-                        video_file.write(video)
-                        video_bytes += len(video)
-                    if audio:
-                        audio_file.write(audio)
+                    video, audio = assembler.push_media_payload(payload, on_unit=save_unit)
                     now = time.monotonic()
                     if video or audio:
                         last_media_at = now
-                    media_time = assembler.video_time
+                    media_time = clock.last_stamp
                     if received_bytes and (last_progress_at == 0 or now - last_progress_at >= 0.4):
                         received_mb = received_bytes / 1048576
-                        if media_time is not None:
-                            percent = min(99.0, max(0.0, (media_time - start).total_seconds() / duration * 100))
+                        if by_name and expected_bytes:
+                            percent = min(99.0, received_bytes / expected_bytes * 100)
+                            progress(percent, f'Downloading file: {percent:.0f}% ({received_mb:.1f} MB)')
+                        elif media_time is not None:
+                            percent = min(99.0, max(0.0, media_time / duration * 100))
                             progress(percent, f'Downloading: {percent:.0f}% ({received_mb:.1f} MB)')
                         elif expected_bytes:
                             percent = min(99.0, received_bytes / expected_bytes * 100)
@@ -184,12 +235,9 @@ def save_recording(config: MonitorConfig, recording: service.RecordingItem, dest
                         else:
                             progress(None, f'Downloading: {received_mb:.1f} MB received')
                         last_progress_at = now
-                    if media_time is not None and assembler.frame_rate:
-                        # Recording endpoints have one-second precision. Allow
-                        # the final frame interval when checking coverage.
-                        if media_time >= end - timedelta(seconds=1 / assembler.frame_rate):
-                            if not covered_at:
-                                covered_at = now
+                    if (not covered_at and media_time is not None
+                            and media_time + clock.interval + 0.001 >= duration):
+                        covered_at = now
                     return bool(video)
                 except Exception as exc:
                     callback_error = exc
@@ -201,12 +249,17 @@ def save_recording(config: MonitorConfig, recording: service.RecordingItem, dest
             watcher.start()
             try:
                 try:
-                    service.run_recording_playback_stream(
+                    artifacts = service.run_recording_playback_stream(
                         config, recording, stop_event=transport_stop, attempts=1, fast_start=False,
+                        download=download,
                         capture_seconds=max(180.0, duration * 3 + 120), data_frame_callback=receive,
                         status_callback=lambda _state, detail: progress(None, detail)
                         if not received_bytes else None,
                     )
+                    eof = artifacts.result.get('recording_eof', False)
+                    probe = artifacts.result.get('tcp_encrypted_probe') or {}
+                    if (probe.get('claim') or {}).get('recv_error'):
+                        timeout_reason = 'The connection was interrupted while receiving the recording.'
                 except service.MonitorCancelled:
                     if stop_event.is_set():
                         raise
@@ -215,72 +268,66 @@ def save_recording(config: MonitorConfig, recording: service.RecordingItem, dest
             finally:
                 watchdog_stop.set()
                 watcher.join(timeout=1)
+            if direct is not None and not stop_event.is_set() and callback_error is None and not deadline_reached:
+                progress(99, 'Finishing MP4...')
+                try:
+                    video_duration = direct.finish(clock.interval)
+                except (ValueError, RuntimeError, TypeError, OverflowError) as exc:
+                    raise service.DownloadUnsupported('Could not finalize the streaming MP4.') from exc
         if stop_event.is_set():
             raise service.MonitorCancelled('Saving cancelled')
         if callback_error is not None:
+            if direct is not None and isinstance(callback_error, (ValueError, RuntimeError, TypeError, OverflowError)):
+                raise service.DownloadUnsupported('Stream requires buffered MP4 export.') from callback_error
             raise SaveError(f'Could not save the recording: {callback_error}') from callback_error
         if not video_bytes:
+            if download and not deadline_reached:
+                raise service.DownloadUnsupported('No usable video in file download.')
             raise SaveError('The camera did not send video for this recording.')
         if deadline_reached:
             raise SaveError(timeout_reason)
-        absolute_timing = (assembler.first_video_time is not None
-                           and assembler.video_time is not None and assembler.frame_rate is not None)
+        absolute_timing = clock.first_stamp is not None and (
+            clock.last_stamp != clock.first_stamp or assembler.frame_rate is not None)
+        size_matches = by_name and expected_bytes > 0 and abs(received_bytes - expected_bytes) < 1024
+        if by_name and expected_bytes and received_bytes + 1023 < expected_bytes:
+            raise SaveError(f'Incomplete download: received {received_bytes:,} of about {expected_bytes:,} bytes.')
+        if download and not eof and not size_matches and not (absolute_timing and covered_at):
+            raise service.DownloadUnsupported('The camera did not confirm the end of the download.')
+        if timeout_reason and not (eof or size_matches or (absolute_timing and covered_at)):
+            raise SaveError(timeout_reason)
         warning = ''
-        if absolute_timing:
-            if assembler.first_video_time > start + timedelta(seconds=1 / assembler.frame_rate) or not covered_at:
-                raise SaveError(timeout_reason or 'The recording ended early. No complete MP4 was saved.')
-        else:
-            # The assembler also supports private/extended XStream headers.
-            # Their video is usable even when the classic FC date is absent.
+        check_range = absolute_timing and (clock.first_stamp >= 1 or not covered_at)
+        if check_range and not (eof and size_matches):
+            raise SaveError(timeout_reason or 'The recording ended early. No complete MP4 was saved.')
+        if not absolute_timing and not (eof and size_matches):
             warning = ('The camera recording timestamps were not recognized. The received video was saved, '
                        'but the full recording time range could not be verified. Check the saved clip.')
-        frame_rate = Fraction(assembler.frame_rate) if assembler.frame_rate else None
-        if frame_rate is None:
-            progress(None, 'Reading video timing...')
-            frame_rate = _bitstream_frame_rate(config.ffmpeg_path, video_path, assembler.video_codec, stop_event)
-        if frame_rate is None:
-            warning += (' ' if warning else '') + (
-                'The camera frame rate was unavailable; FFmpeg uses the timing it detects. Check playback speed.')
-        progress(99, 'Creating MP4...')
-        command = [config.ffmpeg_path, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
-                   '-fflags', '+genpts']
-        if frame_rate is not None:
-            command.extend(['-r', str(frame_rate)])
-        command.extend(['-f', assembler.video_codec, '-i', str(video_path)])
-        has_audio = audio_path.stat().st_size > 0
-        if has_audio:
-            command.extend(['-f', 'alaw', '-ar', '8000', '-ac', '1', '-i', str(audio_path),
-                            '-map', '0:v:0', '-map', '1:a:0', '-c:a', 'aac'])
-        command.extend(['-c:v', 'copy'])
-        if assembler.video_codec == 'hevc':
-            command.extend(['-tag:v', 'hvc1'])
-        if absolute_timing:
-            saved_duration = (end - assembler.first_video_time).total_seconds()
-            command.extend(['-t', str(saved_duration)])
-        # Do not trim against an unknown start time or stretch a short capture
-        # to the requested duration when the recording dates are unavailable.
-        command.extend(['-movflags', '+faststart', str(output_path)])
-        with tempfile.TemporaryFile() as errors:
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                       stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-            mux_deadline = time.monotonic() + max(60, duration / 10)
+        if by_name and expected_bytes and received_bytes >= expected_bytes + 1024:
+            warning = (warning + ' The camera sent more data than its listed file size.').strip()
+        if direct is None:
+            progress(99, 'Creating MP4...')
+            has_audio = audio_path.stat().st_size > 0
+            limit = duration - clock.first_stamp if absolute_timing and not by_name else None
+            # The configured playback FPS is a last resort. Prefer stream timing
+            # when neither the camera nor the audio provides frame intervals.
+            if not (absolute_timing or clock.used_audio or assembler.frame_rate):
+                times = array('q')
             try:
-                while process.poll() is None:
-                    if stop_event.wait(0.2):
-                        raise service.MonitorCancelled('Saving cancelled')
-                    if time.monotonic() >= mux_deadline:
-                        raise SaveError('FFmpeg took too long to create the MP4 file.')
-                if process.returncode != 0:
-                    errors.seek(0)
-                    detail = errors.read(2000).decode('utf-8', errors='replace').strip()
-                    raise SaveError(f'FFmpeg could not create MP4. {detail}')
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=5)
-        if stop_event.is_set():
-            raise service.MonitorCancelled('Saving cancelled')
+                detail, video_duration = buffered_mp4(
+                    video_path, audio_path, output_path, assembler.video_codec,
+                    times, clock.interval, assembler.frame_rate, limit,
+                    lambda: service._raise_if_cancelled(stop_event))
+            except service.MonitorCancelled:
+                raise
+            except (ValueError, RuntimeError, OSError, TypeError, IndexError, OverflowError) as exc:
+                raise SaveError(f'Could not create MP4: {exc}') from exc
+            warning = (warning + ' ' + detail).strip()
+        if check_range:
+            end_gap = 0.0 if covered_at else max(0.0, duration - clock.last_stamp - clock.interval)
+            timing = _verified_time_warning(duration, clock.first_stamp, end_gap, video_duration)
+            warning = (timing + ' ' + warning).strip()
         if not output_path.is_file() or not output_path.stat().st_size:
-            raise SaveError('FFmpeg did not produce a video file.')
+            raise SaveError('No MP4 data was written.')
+        service._raise_if_cancelled(stop_event)
         output_path.replace(destination)
     return SavedRecording(destination, video_bytes, has_audio, warning)

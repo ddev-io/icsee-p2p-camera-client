@@ -19,8 +19,8 @@ class AmsRegionTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
-        self.login = self.root / 'login.txt'
-        self.login.write_text('test-account\ntest-password\n')
+        self.login = self.root / 'desktop_monitor.json'
+        self.login.write_text(json.dumps(dict(account='test-account', account_password='test-password')))
         self.cache_path = self.root / 'ams_cache.json'
         self.cache = ams_regions.AmsCache('test-identity', self.cache_path)
         self.extractor = legacy_api.CloudLiveExtractor()
@@ -195,8 +195,8 @@ class AmsRegionTests(unittest.TestCase):
         def jvss(_extractor, session, device_id, **kwargs):
             session.device_token = 'test-admin-token'
             return session, []
-        config = SimpleNamespace(project_root=self.root, cloud_login_file=self.login, ams_base='')
-        arguments = dict(raw_text='', serial_number=CAMERA, refresh_timeout=1,
+        config = SimpleNamespace(project_root=self.root, account='test-account', account_password='test-password', ams_base='')
+        arguments = dict(serial_number=CAMERA, refresh_timeout=1,
                          runtime_mode='experimental_current', status_callback=None)
         with patch.object(legacy_api.CloudLiveExtractor, 'fetch_jvss_device_login_token', autospec=True, side_effect=jvss):
             auth, info, _, _ = service._load_or_refresh_rps_tokens(config, **arguments)
@@ -206,7 +206,7 @@ class AmsRegionTests(unittest.TestCase):
             count = len(self.requests)
             service._load_or_refresh_rps_tokens(config, **arguments)
             self.assertEqual(len(self.requests), count)
-            self.login.write_text('another-account\nnew-test-password\n')
+            config.account, config.account_password = 'another-account', 'new-test-password'
             self.assertIsNone(service._load_token_cache(config, serial_number=CAMERA, runtime_mode='experimental_current'))
         cache_text = self.cache_path.read_text()
         self.assertNotIn('test-password', cache_text)

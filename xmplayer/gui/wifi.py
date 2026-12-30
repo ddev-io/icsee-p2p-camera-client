@@ -23,7 +23,9 @@ class CameraWifiDialog(tk.Toplevel):
         self._stop_event = threading.Event()
         self._results: queue.Queue = queue.Queue()
         self._poll_id: str | None = None
-        self.title(f'Camera Wi-Fi - {config.device_name}')
+        self.local = config.connection_mode == 'local_ip'
+        self.camera_name = config.local_ip if self.local else config.device_name
+        self.title(f'Camera Wi-Fi - {self.camera_name}')
         self.geometry('760x560')
         self.minsize(600, 480)
         self.transient(parent)
@@ -80,7 +82,9 @@ class CameraWifiDialog(tk.Toplevel):
                                            command=self._toggle_password, bg=palette['panel'], fg=palette['text'],
                                            selectcolor=palette['surface'], activebackground=palette['panel'])
         self.show_password.grid(row=3, column=1, sticky='w')
-        hint = self._label(body, 'Choose a network from the camera list. Saving will temporarily disconnect the camera.',
+        hint_text = ('DVRIP sends Wi-Fi settings without encryption. Use only on a trusted network.'
+                     if self.local else 'Choose a network from the camera list. Saving will temporarily disconnect the camera.')
+        hint = self._label(body, hint_text,
                            wraplength=560, justify='left')
         hint.grid(row=5, column=0, sticky='w', pady=(12, 4))
         self.status_label = self._label(body, variable=self.status_var, wraplength=560, justify='left',
@@ -197,9 +201,14 @@ class CameraWifiDialog(tk.Toplevel):
         except ValueError as exc:
             messagebox.showerror('Camera Wi-Fi', str(exc), parent=self)
             return
+        warning = 'The camera will disconnect while changing networks. '
+        if self.local:
+            warning += ('The Wi-Fi password will be sent without encryption. If the camera gets a new IP address, '
+                        'update it in Settings > Connection > Local IP.')
+        else:
+            warning += 'Wait for it to reconnect before starting video.'
         if not messagebox.askokcancel('Connect camera',
-                f'Connect {self.config_data.device_name} to "{ssid}"?\n\n'
-                'The camera will disconnect while changing networks. Wait for it to reconnect before starting video.',
+                f'Connect {self.camera_name} to "{ssid}"?\n\n{warning}',
                 parent=self):
             return
         self.before_save()
@@ -207,7 +216,7 @@ class CameraWifiDialog(tk.Toplevel):
         self.status_var.set('Sending Wi-Fi settings to the camera...')
         def save():
             try:
-                save_camera_wifi(self.config_data, settings, network, password, stop_event=self._stop_event)
+                return save_camera_wifi(self.config_data, settings, network, password, stop_event=self._stop_event)
             except Exception as exc:
                 # Some transport errors can contain request text. Redact both
                 # the password and its JSON representation before displaying.
@@ -217,7 +226,6 @@ class CameraWifiDialog(tk.Toplevel):
                     for secret in (password, json.dumps(password, ensure_ascii=False)[1:-1]):
                         message = message.replace(secret, '[redacted]')
                 raise RuntimeError(message) from None
-            return ssid
         self._run('saved', save)
 
     def _poll(self) -> None:
@@ -237,8 +245,13 @@ class CameraWifiDialog(tk.Toplevel):
                         network.ssid, network.auth, network.signal, network.channel or ''))
                 self.status_var.set(result.scan_error or (
                     f'Found {len(result.networks)} networks. Choose one from the list.' if result.networks else 'No networks found. Refresh to scan again.'))
+            elif kind == 'saved' and result:
+                self.status_var.set('Settings saved. The camera requires a restart. Check its IP address after restarting.')
+                self.current_var.set('Current network: restart required')
             elif kind == 'saved':
-                self.status_var.set('Camera acknowledged the Wi-Fi settings. Wait for it to reconnect, then refresh to check the current network.')
+                self.status_var.set('Camera acknowledged the Wi-Fi settings. Wait for it to reconnect. '
+                                    + ('If its IP changed, update Local IP in Settings > Connection.' if self.local
+                                       else 'Refresh to check the current network.'))
                 self.current_var.set('Current network: waiting for camera to reconnect')
             else:
                 self.status_var.set(result)

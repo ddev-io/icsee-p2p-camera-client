@@ -9,6 +9,7 @@ from typing import Any
 
 from ..config.loader import MonitorConfig
 from . import legacy_api, legacy_cli, service
+from .local_ip import LocalError
 
 WIFI_CONFIG = 'NetWork.Wifi'
 WIFI_SCAN = 'WifiAP'
@@ -132,6 +133,30 @@ def _find_response(result: dict[str, Any], name: str, cmd: int) -> dict[str, Any
     return None
 
 
+def _local_command(camera, name: str, cmd: int, body=None, timeout: int = 20) -> dict[str, Any]:
+    payload = {'Name': name}
+    if body is not None:
+        payload[name] = body
+    service._raise_if_cancelled(camera.stop)
+    try:
+        response = camera.request(cmd, payload, timeout)
+    except (OSError, LocalError):
+        service._raise_if_cancelled(camera.stop)
+        if body is not None:
+            raise WifiSaveUnconfirmed(
+                'No save acknowledgement. The camera may have switched Wi-Fi. '
+                'Check its IP address and refresh the settings before trying again.'
+            ) from None
+        raise service.MonitorCaptureError(f'No valid DVRIP response for {name}.') from None
+    ret = str(response.get('Ret'))
+    if ret not in {'0', '100'} and not (body is not None and ret == '150'):
+        if body is not None and not ret.isdecimal():
+            raise WifiSaveUnconfirmed('Save not confirmed. Check the camera IP and refresh before retrying.')
+        code = f' (Ret={ret})' if ret.isdecimal() and len(ret) <= 5 else ''
+        raise service.MonitorCaptureError(f'Camera rejected {name}{code}. Check support and permissions.')
+    return response
+
+
 def _command(
     config: MonitorConfig,
     name: str,
@@ -142,13 +167,15 @@ def _command(
     stop_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     service._raise_if_cancelled(stop_event)
-    login_text = service._connection_login_text(config)
+    if getattr(config, 'connection_mode', 'account') == 'local_ip':
+        with service._local_connection(config, stop_event) as camera:
+            return _local_command(camera, name, cmd, body, timeout)
+    service._validate_connection(config)
     serial = config.device_id.strip()
     if not serial:
         raise service.MonitorCaptureError('Select a camera before configuring Wi-Fi')
     authcode, _auth_info, admin_token, _admin_info = service._load_or_refresh_rps_tokens(
         config,
-        raw_text=login_text,
         serial_number=serial,
         refresh_timeout=max(timeout, 12),
         runtime_mode=config.runtime_mode,
@@ -209,13 +236,20 @@ def _command(
 
 
 def read_camera_wifi(config: MonitorConfig, *, stop_event: threading.Event | None = None) -> CameraWifi:
-    response = _command(config, WIFI_CONFIG, GET_CONFIG, stop_event=stop_event)
+    if getattr(config, 'connection_mode', 'account') == 'local_ip':
+        with service._local_connection(config, stop_event) as camera:
+            return _read_settings(lambda name, cmd: _local_command(camera, name, cmd))
+    return _read_settings(lambda name, cmd: _command(config, name, cmd, stop_event=stop_event))
+
+
+def _read_settings(command) -> CameraWifi:
+    response = command(WIFI_CONFIG, GET_CONFIG)
     current = response.get(WIFI_CONFIG)
     if not isinstance(current, dict) or not current:
         raise service.MonitorCaptureError('Camera does not expose NetWork.Wifi settings')
     settings = CameraWifi(current_ssid=_decode_ssid(current.get('SSID')), networks=[], _config=current)
     try:
-        settings.networks = parse_wifi_networks(_command(config, WIFI_SCAN, SCAN_WIFI, stop_event=stop_event))
+        settings.networks = parse_wifi_networks(command(WIFI_SCAN, SCAN_WIFI))
     except service.MonitorCancelled:
         raise
     except service.MonitorCaptureError as exc:
@@ -230,7 +264,8 @@ def save_camera_wifi(
     password: str,
     *,
     stop_event: threading.Event | None = None,
-) -> None:
+) -> bool:
+    """Return whether the camera explicitly requested a restart."""
     if network not in settings.networks:
         raise ValueError('Choose a network from the latest camera scan')
     security = wifi_network_security(network)
@@ -242,7 +277,8 @@ def save_camera_wifi(
         password = ''
     body = build_wifi_config(settings._config, network.ssid, password)
     try:
-        _command(config, WIFI_CONFIG, SET_CONFIG, body=body, stop_event=stop_event)
+        reply = _command(config, WIFI_CONFIG, SET_CONFIG, body=body, stop_event=stop_event)
+        return str(reply.get('Ret')) == '150'
     finally:
         # The write may have changed the network even without an acknowledgement.
         # Require a fresh read before another write and discard the old password.

@@ -170,6 +170,10 @@ def consume_xstream_frames(data: bytes):
         if idx + 5 > n:
             break
         head = head_size_for_type(t, data[idx:])
+        # FC length is stored at offset 12, beyond its 8-byte outer header.
+        # A DVRIP block can split the inner header at any byte.
+        if t == 0xFC and idx + 16 > n:
+            break
         if idx + head > n:
             break
         try:

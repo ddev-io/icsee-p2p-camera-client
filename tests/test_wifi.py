@@ -100,9 +100,7 @@ class WifiTests(unittest.TestCase):
         self.assertEqual(wifi._find_response(result, wifi.WIFI_CONFIG, wifi.GET_CONFIG)['Ret'], 100)
 
     def _config(self, root):
-        login = root / 'login.txt'
-        login.write_text('test-user\ntest-password\n')
-        return SimpleNamespace(cloud_login_file=login, device_id='test-camera', runtime_mode='experimental_current',
+        return SimpleNamespace(account='test-user', account_password='test-password', device_id='test-camera', runtime_mode='experimental_current',
                                controller_profile='app_reference_first_6611')
 
     def test_transport_builds_encrypted_scan_request_with_runtime_session(self):
