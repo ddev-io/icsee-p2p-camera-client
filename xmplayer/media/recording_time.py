@@ -81,6 +81,10 @@ class RecordingClock:
         self._audio = _AudioCadence()
         self.used_audio = False
 
+    @property
+    def audio_period(self) -> float | None:
+        return self._audio.period
+
     def relative_time(self, stream: LiveXStreamHevcAssembler) -> float | None:
         if self.origin is None or stream.video_time is None:
             return None

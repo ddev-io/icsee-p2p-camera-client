@@ -59,6 +59,47 @@ class SavedRecording:
     warning: str = ''
 
 
+class _ExportTimeline:
+    """Map coarse camera timestamps to MP4 time without changing archive coverage."""
+
+    def __init__(self):
+        self.previous: float | None = None
+        self.elapsed = self.audio_origin = 0.0
+        self.epoch = 0
+        self.locked = False
+
+    def video_pts(self, clock: RecordingClock, stream: LiveXStreamHevcAssembler) -> int:
+        position = clock.advance(stream)
+        step = 0.0 if self.previous is None else position - self.previous
+        audio = stream.alaw_samples / 8000
+        period = clock.audio_period
+        reset = (self.previous is None or stream.millisecond_time or stream.audio_epoch != self.epoch
+                 or step > max(0.5, 3 * clock.interval))
+        self.epoch = stream.audio_epoch
+        self.previous = position
+        # FPS calibration alone cannot undo jumps caused by rounded FC/FE
+        # keyframes. Follow cumulative samples, smoothing packet-boundary jitter.
+        self.locked = False
+        if not reset and period is not None:
+            predicted = self.elapsed + period
+            error = audio - self.audio_origin - predicted
+            if abs(error) <= max(0.5, 3 * period):
+                limit = period * 0.25
+                self.elapsed = predicted + max(-limit, min(limit, error * 0.2))
+                self.locked = True
+        if not self.locked:
+            self.elapsed += step
+            if reset or period is not None:
+                self.audio_origin = audio - self.elapsed
+        return round(self.elapsed * 1_000_000)
+
+    def last_interval(self, clock: RecordingClock, stream: LiveXStreamHevcAssembler) -> float:
+        tail = stream.alaw_samples / 8000 - self.elapsed
+        if self.locked and self.epoch == stream.audio_epoch and 0.001 <= tail <= max(0.5, 3 * clock.interval):
+            return tail
+        return clock.interval
+
+
 def _verified_time_warning(duration: float, first: float, end_gap: float,
                            video_duration: float | None) -> str:
     """Only for a named file with both a matching size and a final packet."""
@@ -109,6 +150,7 @@ def _save_attempt(config: MonitorConfig, recording: service.RecordingItem, desti
     duration = (end - start).total_seconds()
     assembler = LiveXStreamHevcAssembler(track_timestamps=True)
     clock = RecordingClock(start, 0, duration, config.playback_fps)
+    timeline = _ExportTimeline()
     times = array('q')
     transport_stop = threading.Event()
     watchdog_stop = threading.Event()
@@ -179,7 +221,7 @@ def _save_attempt(config: MonitorConfig, recording: service.RecordingItem, desti
                         audio_file.write(sound)
                     has_audio |= bool(sound)
                     return
-                pts = round(clock.advance(assembler) * 1_000_000)
+                pts = timeline.video_pts(clock, assembler)
                 if not video_bytes:
                     if download and keyframe and (assembler.frame_rate or assembler.explicit_time):
                         try:
@@ -271,7 +313,7 @@ def _save_attempt(config: MonitorConfig, recording: service.RecordingItem, desti
             if direct is not None and not stop_event.is_set() and callback_error is None and not deadline_reached:
                 progress(99, 'Finishing MP4...')
                 try:
-                    video_duration = direct.finish(clock.interval)
+                    video_duration = direct.finish(timeline.last_interval(clock, assembler))
                 except (ValueError, RuntimeError, TypeError, OverflowError) as exc:
                     raise service.DownloadUnsupported('Could not finalize the streaming MP4.') from exc
         if stop_event.is_set():
@@ -315,7 +357,7 @@ def _save_attempt(config: MonitorConfig, recording: service.RecordingItem, desti
             try:
                 detail, video_duration = buffered_mp4(
                     video_path, audio_path, output_path, assembler.video_codec,
-                    times, clock.interval, assembler.frame_rate, limit,
+                    times, timeline.last_interval(clock, assembler), assembler.frame_rate, limit,
                     lambda: service._raise_if_cancelled(stop_event))
             except service.MonitorCancelled:
                 raise
